@@ -73,8 +73,8 @@ pub fn apply_zbsdiff1(old_data: &[u8], patch_blob: &[u8]) -> Result<Vec<u8>> {
         .context("failed to decompress ZBSDIFF1 control block")?;
     let diff_bytes = zlib_decompress(&patch[ctrl_end..diff_end])
         .context("failed to decompress ZBSDIFF1 diff block")?;
-    let extra_bytes = zlib_decompress(&patch[diff_end..])
-        .context("failed to decompress ZBSDIFF1 extra block")?;
+    let extra_bytes =
+        zlib_decompress(&patch[diff_end..]).context("failed to decompress ZBSDIFF1 extra block")?;
 
     let new_len = new_size as usize;
     let mut out = vec![0u8; new_len];
@@ -157,7 +157,8 @@ impl PatchManifest {
     pub fn parse(raw: &[u8]) -> Result<Self> {
         let decoded_storage;
         let data = if raw.len() >= 4 && &raw[0..4] == b"BLTE" {
-            decoded_storage = decode_blte(raw).context("failed to decode BLTE-wrapped PA manifest")?;
+            decoded_storage =
+                decode_blte(raw).context("failed to decode BLTE-wrapped PA manifest")?;
             decoded_storage.as_slice()
         } else {
             raw
@@ -258,12 +259,8 @@ impl PatchManifest {
                     let mut patch_ekey = [0u8; 16];
                     patch_ekey.copy_from_slice(&block[p..p + 16]);
                     p += 16;
-                    let patch_size = u32::from_be_bytes([
-                        block[p],
-                        block[p + 1],
-                        block[p + 2],
-                        block[p + 3],
-                    ]);
+                    let patch_size =
+                        u32::from_be_bytes([block[p], block[p + 1], block[p + 2], block[p + 3]]);
                     p += 4;
                     let _patch_idx = block[p];
                     p += 1;

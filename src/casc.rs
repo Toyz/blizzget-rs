@@ -23,9 +23,24 @@ pub fn hashlittle(data: &[u8], initval: u32) -> u32 {
     let mut len = data.len();
 
     while len > 12 {
-        a = a.wrapping_add(u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]));
-        b = b.wrapping_add(u32::from_le_bytes([data[i + 4], data[i + 5], data[i + 6], data[i + 7]]));
-        c = c.wrapping_add(u32::from_le_bytes([data[i + 8], data[i + 9], data[i + 10], data[i + 11]]));
+        a = a.wrapping_add(u32::from_le_bytes([
+            data[i],
+            data[i + 1],
+            data[i + 2],
+            data[i + 3],
+        ]));
+        b = b.wrapping_add(u32::from_le_bytes([
+            data[i + 4],
+            data[i + 5],
+            data[i + 6],
+            data[i + 7],
+        ]));
+        c = c.wrapping_add(u32::from_le_bytes([
+            data[i + 8],
+            data[i + 9],
+            data[i + 10],
+            data[i + 11],
+        ]));
 
         a = a.wrapping_sub(c);
         a ^= c.rotate_left(4);
@@ -122,7 +137,11 @@ impl CascWriter {
         if hash.len() < 4 {
             return Ok(());
         }
-        let dir = self.casc_root.join("config").join(&hash[0..2]).join(&hash[2..4]);
+        let dir = self
+            .casc_root
+            .join("config")
+            .join(&hash[0..2])
+            .join(&hash[2..4]);
         fs::create_dir_all(&dir)?;
         fs::write(dir.join(hash), bytes)?;
         Ok(())
@@ -143,7 +162,10 @@ impl CascWriter {
             } else {
                 0
             };
-            let path = self.casc_root.join("data").join(format!("data.{file_idx:03}"));
+            let path = self
+                .casc_root
+                .join("data")
+                .join(format!("data.{file_idx:03}"));
             let f = File::create(&path)
                 .with_context(|| format!("failed to create CASC data file {}", path.display()))?;
             self.data_file = Some(f);
@@ -187,7 +209,7 @@ impl CascWriter {
         }
 
         for (bucket_idx, entries) in self.buckets.iter_mut().enumerate() {
-            entries.sort_by(|a, b| a.key.cmp(&b.key));
+            entries.sort_by_key(|a| a.key);
 
             // IndexHeader (16 bytes):
             // version: u16 LE (7), keyIndex: u8, extraBytes: u8 (0),
@@ -211,7 +233,8 @@ impl CascWriter {
                 let mut rec = [0u8; 18];
                 rec[0..9].copy_from_slice(&e.key);
                 // 5-byte encoded position: top 10 bits = archive_idx, bottom 30 bits = offset (BE)
-                let combined: u64 = ((e.archive_idx as u64) << 30) | (e.offset as u64 & 0x3FFF_FFFF);
+                let combined: u64 =
+                    ((e.archive_idx as u64) << 30) | (e.offset as u64 & 0x3FFF_FFFF);
                 let pos_bytes = combined.to_be_bytes();
                 rec[9..14].copy_from_slice(&pos_bytes[3..8]);
                 rec[14..18].copy_from_slice(&e.size.to_le_bytes());
@@ -238,6 +261,7 @@ impl CascWriter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn write_build_info(
     output_dir: &Path,
     branch: &str,
@@ -341,7 +365,12 @@ impl LocalCascReader {
             let offs_bytes = hdr[5] as usize;
             let key_bytes = hdr[6] as usize;
             let seg_bits = hdr[7] as u32;
-            if size_bytes != 4 || offs_bytes != 5 || key_bytes != 9 || seg_bits == 0 || seg_bits >= 40 {
+            if size_bytes != 4
+                || offs_bytes != 5
+                || key_bytes != 9
+                || seg_bits == 0
+                || seg_bits >= 40
+            {
                 continue;
             }
 
@@ -355,12 +384,9 @@ impl LocalCascReader {
             if pos + 8 > bytes.len() {
                 continue;
             }
-            let block_size = u32::from_le_bytes([
-                bytes[pos],
-                bytes[pos + 1],
-                bytes[pos + 2],
-                bytes[pos + 3],
-            ]) as usize;
+            let block_size =
+                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
             pos += 8;
             let end = (pos + block_size).min(bytes.len());
             let entry_len = key_bytes + offs_bytes + size_bytes; // 18

@@ -116,13 +116,16 @@ pub fn parse_cdn_index(
             let (archive_idx, offset) = match footer.offset_bytes {
                 0 => (None, 0),
                 4 => {
-                    let off = u32::from_be_bytes([page[p], page[p + 1], page[p + 2], page[p + 3]]) as u64;
+                    let off =
+                        u32::from_be_bytes([page[p], page[p + 1], page[p + 2], page[p + 3]]) as u64;
                     p += 4;
                     (default_archive_idx, off)
                 }
                 6 => {
                     let a_idx = u16::from_be_bytes([page[p], page[p + 1]]) as usize;
-                    let off = u32::from_be_bytes([page[p + 2], page[p + 3], page[p + 4], page[p + 5]]) as u64;
+                    let off =
+                        u32::from_be_bytes([page[p + 2], page[p + 3], page[p + 4], page[p + 5]])
+                            as u64;
                     p += 6;
                     (Some(a_idx), off)
                 }

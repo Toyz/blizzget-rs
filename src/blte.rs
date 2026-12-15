@@ -34,7 +34,10 @@ pub fn decode_blte_with_keyring(data: &[u8], keyring: Option<&Keyring>) -> Resul
     }
 
     if data.len() < header_size || header_size < 12 {
-        bail!("truncated BLTE header (header_size={header_size}, len={})", data.len());
+        bail!(
+            "truncated BLTE header (header_size={header_size}, len={})",
+            data.len()
+        );
     }
 
     let flags = data[8];
@@ -54,8 +57,11 @@ pub fn decode_blte_with_keyring(data: &[u8], keyring: Option<&Keyring>) -> Resul
     let mut total_decomp = 0usize;
     let mut off = 12;
     for _ in 0..chunk_count {
-        let comp_size = u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
-        let decomp_size = u32::from_be_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]) as usize;
+        let comp_size =
+            u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+        let decomp_size =
+            u32::from_be_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]])
+                as usize;
         let mut checksum = [0u8; 16];
         checksum.copy_from_slice(&data[off + 8..off + 24]);
         total_decomp = total_decomp.saturating_add(decomp_size);
@@ -117,7 +123,10 @@ fn decode_chunk(
             if let Some(exp) = expected_len
                 && payload.len() != exp
             {
-                bail!("raw BLTE chunk size mismatch (expected {exp}, got {})", payload.len());
+                bail!(
+                    "raw BLTE chunk size mismatch (expected {exp}, got {})",
+                    payload.len()
+                );
             }
             out.extend_from_slice(payload);
             Ok(())
@@ -125,7 +134,9 @@ fn decode_chunk(
         b'Z' => {
             let start_len = out.len();
             let mut decoder = ZlibDecoder::new(&chunk[1..]);
-            decoder.read_to_end(out).context("zlib decompression failed")?;
+            decoder
+                .read_to_end(out)
+                .context("zlib decompression failed")?;
             if let Some(exp) = expected_len
                 && out.len() - start_len != exp
             {
@@ -179,7 +190,10 @@ fn decode_chunk(
 
             decode_chunk(&decrypted, chunk_idx, expected_len, keyring, out)
         }
-        mode => bail!("unsupported BLTE compression mode: 0x{mode:02x} ({})", mode as char),
+        mode => bail!(
+            "unsupported BLTE compression mode: 0x{mode:02x} ({})",
+            mode as char
+        ),
     }
 }
 

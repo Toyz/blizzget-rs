@@ -69,7 +69,12 @@ fn read_u40_be(b: &[u8]) -> u64 {
         | (b[4] as u64)
 }
 
-fn read_tags(data: &[u8], pos: &mut usize, num_tags: usize, num_entries: usize) -> Result<Vec<Tag>> {
+fn read_tags(
+    data: &[u8],
+    pos: &mut usize,
+    num_tags: usize,
+    num_entries: usize,
+) -> Result<Vec<Tag>> {
     let mask_size = num_entries.div_ceil(8);
     let mut tags = Vec::with_capacity(num_tags);
     for _ in 0..num_tags {
@@ -81,7 +86,11 @@ fn read_tags(data: &[u8], pos: &mut usize, num_tags: usize, num_entries: usize) 
         *pos += 2;
         let mask = data[*pos..*pos + mask_size].to_vec();
         *pos += mask_size;
-        tags.push(Tag { name, tag_type, mask });
+        tags.push(Tag {
+            name,
+            tag_type,
+            mask,
+        });
     }
     Ok(tags)
 }
@@ -169,7 +178,8 @@ impl InstallManifest {
             let mut ckey = [0u8; 16];
             ckey.copy_from_slice(&data[pos..pos + 16]);
             pos += 16;
-            let file_size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+            let file_size =
+                u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
             pos += 4;
             let path = raw_path.replace('\\', "/");
             entries.push(InstallEntry {
@@ -191,7 +201,11 @@ impl InstallManifest {
 /// - If `selected_tags` is empty, all entries match.
 /// - Otherwise, tags are grouped by `tag_type`: an entry matches if, for every tag_type
 ///   present in `selected_tags`, it matches AT LEAST ONE selected tag of that type (standard TACT logic).
-pub fn evaluate_tag_filter(tags: &[Tag], num_entries: usize, selected_tags: &[String]) -> Vec<bool> {
+pub fn evaluate_tag_filter(
+    tags: &[Tag],
+    num_entries: usize,
+    selected_tags: &[String],
+) -> Vec<bool> {
     if selected_tags.is_empty() {
         return vec![true; num_entries];
     }

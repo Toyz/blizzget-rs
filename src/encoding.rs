@@ -134,7 +134,8 @@ impl EncodingTable {
             while p + 25 <= page.len() {
                 let mut ekey = [0u8; 16];
                 ekey.copy_from_slice(&page[p..p + 16]);
-                let espec_index = u32::from_be_bytes([page[p + 16], page[p + 17], page[p + 18], page[p + 19]]);
+                let espec_index =
+                    u32::from_be_bytes([page[p + 16], page[p + 17], page[p + 18], page[p + 19]]);
                 let encoded_size = read_u40_be(&page[p + 20..p + 25]);
                 if espec_index == u32::MAX || ekey == [0u8; 16] {
                     break;

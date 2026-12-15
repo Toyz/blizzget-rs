@@ -13,9 +13,7 @@ use crate::encoding::{EncodingTable, Key16};
 use crate::filter::PathFilter;
 use crate::index::{ArchiveLocation, parse_cdn_index};
 use crate::keyring::Keyring;
-use crate::manifest::{
-    DownloadManifest, InstallManifest, evaluate_tag_filter, group_tags_by_type,
-};
+use crate::manifest::{DownloadManifest, InstallManifest, evaluate_tag_filter, group_tags_by_type};
 use crate::ngdp::{KvConfig, NgdpClient, ProductConfigInfo, VersionRow};
 use crate::patch::{PatchManifest, apply_zbsdiff1};
 
@@ -67,10 +65,13 @@ pub struct ResolvedBuild {
 }
 
 fn parse_key16(hex_str: &str) -> Result<Key16> {
-    let bytes = hex::decode(hex_str.trim())
-        .with_context(|| format!("invalid hex key '{hex_str}'"))?;
+    let bytes =
+        hex::decode(hex_str.trim()).with_context(|| format!("invalid hex key '{hex_str}'"))?;
     if bytes.len() != 16 {
-        bail!("expected 16-byte key, got {} bytes for '{hex_str}'", bytes.len());
+        bail!(
+            "expected 16-byte key, got {} bytes for '{hex_str}'",
+            bytes.len()
+        );
     }
     let mut out = [0u8; 16];
     out.copy_from_slice(&bytes);
@@ -182,7 +183,8 @@ pub async fn resolve_build(opts: &ResolveOptions) -> Result<ResolvedBuild> {
         .with_context(|| format!("failed to fetch encoding file {enc_ekey_hex}"))?;
     let encoding_decoded = decode_blte_with_keyring(&encoding_raw, keyring.as_deref())
         .context("failed to decode encoding BLTE")?;
-    let encoding = EncodingTable::parse(&encoding_decoded).context("failed to parse encoding table")?;
+    let encoding =
+        EncodingTable::parse(&encoding_decoded).context("failed to parse encoding table")?;
 
     // Fetch and decode Download manifest if present
     let mut download_ekey = None;
@@ -205,7 +207,8 @@ pub async fn resolve_build(opts: &ResolveOptions) -> Result<ResolvedBuild> {
             .with_context(|| format!("failed to fetch download manifest {ekey_hex}"))?;
         let decoded = decode_blte_with_keyring(&raw, keyring.as_deref())
             .context("failed to decode download manifest BLTE")?;
-        let parsed = DownloadManifest::parse(&decoded).context("failed to parse download manifest")?;
+        let parsed =
+            DownloadManifest::parse(&decoded).context("failed to parse download manifest")?;
         download_ekey = Some(ek);
         download_raw = Some(raw);
         download_manifest = Some(parsed);
@@ -232,7 +235,8 @@ pub async fn resolve_build(opts: &ResolveOptions) -> Result<ResolvedBuild> {
             .with_context(|| format!("failed to fetch install manifest {ekey_hex}"))?;
         let decoded = decode_blte_with_keyring(&raw, keyring.as_deref())
             .context("failed to decode install manifest BLTE")?;
-        let parsed = InstallManifest::parse(&decoded).context("failed to parse install manifest")?;
+        let parsed =
+            InstallManifest::parse(&decoded).context("failed to parse install manifest")?;
         install_ekey = Some(ek);
         install_raw = Some(raw);
         install_manifest = Some(parsed);
@@ -280,7 +284,10 @@ pub fn print_build_info(b: &ResolvedBuild, list_files: bool, filter: &PathFilter
         }
     }
     println!("Region:           {}", b.region);
-    println!("Version:          {} (BuildId {})", b.version_row.versions_name, b.version_row.build_id);
+    println!(
+        "Version:          {} (BuildId {})",
+        b.version_row.versions_name, b.version_row.build_id
+    );
     if let Some(name) = b.build_config.get("build-name") {
         println!("Build Name:       {name}");
     }
@@ -305,7 +312,11 @@ pub fn print_build_info(b: &ResolvedBuild, list_files: bool, filter: &PathFilter
             .map(|kr| format!(" ({} keys loaded)", kr.len()))
             .unwrap_or_default()
     );
-    println!("CDN Path:         {} ({})", b.client.cdn_path, b.client.hosts.join(", "));
+    println!(
+        "CDN Path:         {} ({})",
+        b.client.cdn_path,
+        b.client.hosts.join(", ")
+    );
     println!(
         "Encoding Table:   {} CKeys, {} EKeys, {} ESpecs",
         b.encoding.ckey_map.len(),
@@ -353,7 +364,12 @@ pub fn print_build_info(b: &ResolvedBuild, list_files: bool, filter: &PathFilter
         if list_files {
             println!("\nInstall Files:");
             for e in inst.entries.iter().filter(|e| filter.matches(&e.path)) {
-                println!("  {:>10}  {}  ({})", e.file_size, e.path, hex::encode(e.ckey));
+                println!(
+                    "  {:>10}  {}  ({})",
+                    e.file_size,
+                    e.path,
+                    hex::encode(e.ckey)
+                );
             }
         }
     }
@@ -378,9 +394,7 @@ async fn load_cdn_indices(
     if let Some(group_hash) = b.cdn_config.get("archive-group").map(|s| first_token(s))
         && !group_hash.is_empty()
     {
-        let group_bytes = local_casc
-            .and_then(|lc| lc.read_cached_cdn_index(group_hash))
-            .or_else(|| None);
+        let group_bytes = local_casc.and_then(|lc| lc.read_cached_cdn_index(group_hash));
         let fetched = match group_bytes {
             Some(bytes) => Ok(bytes),
             None => b.client.fetch_bytes("data", group_hash, ".index").await,
@@ -425,10 +439,8 @@ async fn load_cdn_indices(
         if !to_fetch.is_empty() {
             let pb = ProgressBar::new(to_fetch.len() as u64);
             pb.set_style(
-                ProgressStyle::with_template(
-                    "{msg} [{bar:40.cyan/blue}] {pos}/{len} ({eta})",
-                )?
-                .progress_chars("=> "),
+                ProgressStyle::with_template("{msg} [{bar:40.cyan/blue}] {pos}/{len} ({eta})")?
+                    .progress_chars("=> "),
             );
             pb.set_message("Loading CDN indices");
 
@@ -514,29 +526,26 @@ async fn load_patch_indices(
     if !loaded_group && !archives.is_empty() {
         let pb = ProgressBar::new(archives.len() as u64);
         pb.set_style(
-            ProgressStyle::with_template(
-                "{msg} [{bar:40.magenta/blue}] {pos}/{len} ({eta})",
-            )?
-            .progress_chars("=> "),
+            ProgressStyle::with_template("{msg} [{bar:40.magenta/blue}] {pos}/{len} ({eta})")?
+                .progress_chars("=> "),
         );
         pb.set_message("Loading patch indices");
 
         let client = b.client.clone();
-        let results: Vec<(usize, Result<Vec<u8>>)> = stream::iter(
-            archives.iter().enumerate().map(|(i, h)| (i, h.clone())),
-        )
-        .map(|(i, h)| {
-            let c = client.clone();
-            let pb = pb.clone();
-            async move {
-                let res = c.fetch_bytes("patch", &h, ".index").await;
-                pb.inc(1);
-                (i, res)
-            }
-        })
-        .buffer_unordered(concurrency)
-        .collect()
-        .await;
+        let results: Vec<(usize, Result<Vec<u8>>)> =
+            stream::iter(archives.iter().enumerate().map(|(i, h)| (i, h.clone())))
+                .map(|(i, h)| {
+                    let c = client.clone();
+                    let pb = pb.clone();
+                    async move {
+                        let res = c.fetch_bytes("patch", &h, ".index").await;
+                        pb.inc(1);
+                        (i, res)
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .collect()
+                .await;
         pb.finish_and_clear();
 
         let mut total_entries = 0usize;
@@ -737,15 +746,23 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
         let from_canon = fs::canonicalize(from_dir)
             .with_context(|| format!("--from directory not found: {}", from_dir.display()))?;
         fs::create_dir_all(&opts.output_dir).with_context(|| {
-            format!("failed to create output directory {}", opts.output_dir.display())
+            format!(
+                "failed to create output directory {}",
+                opts.output_dir.display()
+            )
         })?;
         let out_canon = fs::canonicalize(&opts.output_dir)?;
         if from_canon == out_canon {
-            bail!("--from and --output must be different directories so the source install is preserved");
+            bail!(
+                "--from and --output must be different directories so the source install is preserved"
+            );
         }
     } else {
         fs::create_dir_all(&opts.output_dir).with_context(|| {
-            format!("failed to create output directory {}", opts.output_dir.display())
+            format!(
+                "failed to create output directory {}",
+                opts.output_dir.display()
+            )
         })?;
     }
 
@@ -799,7 +816,9 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                 Err(e) => eprintln!("Warning: failed to fetch PA manifest {patch_hash}: {e}"),
             }
         } else {
-            eprintln!("Target build has no PA patch manifest; will reuse unchanged local blobs and fetch new files.");
+            eprintln!(
+                "Target build has no PA patch manifest; will reuse unchanged local blobs and fetch new files."
+            );
         }
 
         let mut ekey_to_ckey = HashMap::with_capacity(b.encoding.ckey_map.len());
@@ -930,7 +949,8 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                             // 1. Reuse exact unchanged EKey from local CASC
                             if let Some(reader) = &ctx.local_casc
                                 && let Ok(Some(local_blte)) = reader.read_blte_by_ekey(&ekey)
-                                && let Ok(dec) = decode_blte_with_keyring(&local_blte, keyring.as_deref())
+                                && let Ok(dec) =
+                                    decode_blte_with_keyring(&local_blte, keyring.as_deref())
                             {
                                 decoded_opt = Some(dec);
                                 if keep_blte_for_casc {
@@ -956,9 +976,8 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
 
                             // 3. Try ZBSDIFF1 differential patch via PA manifest
                             if decoded_opt.is_none() {
-                                let fallback_ref = local_extracted
-                                    .as_ref()
-                                    .map(|(m, b)| (m, b.as_slice()));
+                                let fallback_ref =
+                                    local_extracted.as_ref().map(|(m, b)| (m, b.as_slice()));
                                 if let Some((patched, patch_dl_size)) = try_delta_patch(
                                     &client,
                                     ctx,
@@ -968,7 +987,8 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                                 )
                                 .await
                                 {
-                                    let saved = (entry.file_size as u64).saturating_sub(patch_dl_size);
+                                    let saved =
+                                        (entry.file_size as u64).saturating_sub(patch_dl_size);
                                     decoded_opt = Some(patched);
                                     origin = AcquireOrigin::DeltaPatched { saved_bytes: saved };
                                 }
@@ -981,9 +1001,13 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                             None => {
                                 let blte = fetch_ekey_blte(&client, &archives, &index_map, &ekey)
                                     .await
-                                    .with_context(|| format!("fetch failed for '{}'", entry.path))?;
+                                    .with_context(|| {
+                                        format!("fetch failed for '{}'", entry.path)
+                                    })?;
                                 let d = decode_blte_with_keyring(&blte, keyring.as_deref())
-                                    .with_context(|| format!("BLTE decode failed for '{}'", entry.path))?;
+                                    .with_context(|| {
+                                        format!("BLTE decode failed for '{}'", entry.path)
+                                    })?;
                                 if keep_blte_for_casc {
                                     blte_opt = Some(blte);
                                 }
@@ -1093,7 +1117,8 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                             if let Some(ctx) = &patch_ctx {
                                 // 1. Reuse exact unchanged EKey locally
                                 if let Some(reader) = &ctx.local_casc
-                                    && let Ok(Some(local_blte)) = reader.read_blte_by_ekey(&entry.ekey)
+                                    && let Ok(Some(local_blte)) =
+                                        reader.read_blte_by_ekey(&entry.ekey)
                                 {
                                     blte_opt = Some(local_blte);
                                     origin = AcquireOrigin::LocalReuse;
@@ -1161,10 +1186,7 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
         cw.finish()?;
 
         // Write .build.info
-        let install_key = b
-            .install_ekey
-            .map(hex::encode)
-            .unwrap_or_default();
+        let install_key = b.install_ekey.map(hex::encode).unwrap_or_default();
         let install_size = b
             .install_ekey
             .and_then(|ek| b.encoding.get_ekey(&ek))

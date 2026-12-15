@@ -168,7 +168,12 @@ impl NgdpClient {
             .context("failed to initialize HTTP client")
     }
 
-    pub async fn fetch_patch_table(http: &Client, product: &str, region: &str, table: &str) -> Result<String> {
+    pub async fn fetch_patch_table(
+        http: &Client,
+        product: &str,
+        region: &str,
+        table: &str,
+    ) -> Result<String> {
         let urls = [
             format!("http://{region}.patch.battle.net:1119/{product}/{table}"),
             format!("http://us.patch.battle.net:1119/{product}/{table}"),
@@ -195,7 +200,11 @@ impl NgdpClient {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to fetch {table} for {product}")))
     }
 
-    pub async fn fetch_versions(http: &Client, product: &str, region: &str) -> Result<Vec<VersionRow>> {
+    pub async fn fetch_versions(
+        http: &Client,
+        product: &str,
+        region: &str,
+    ) -> Result<Vec<VersionRow>> {
         let body = Self::fetch_patch_table(http, product, region, "versions").await?;
         let mut out = Vec::new();
         for row in parse_bpsv(&body) {
@@ -208,10 +217,7 @@ impl NgdpClient {
                 build_config: row.get("BuildConfig").cloned().unwrap_or_default(),
                 cdn_config: row.get("CDNConfig").cloned().unwrap_or_default(),
                 keyring: row.get("KeyRing").cloned().unwrap_or_default(),
-                build_id: row
-                    .get("BuildId")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0),
+                build_id: row.get("BuildId").and_then(|s| s.parse().ok()).unwrap_or(0),
                 versions_name: row.get("VersionsName").cloned().unwrap_or_default(),
                 product_config: row.get("ProductConfig").cloned().unwrap_or_default(),
             });
@@ -341,7 +347,8 @@ impl NgdpClient {
                                 ));
                             }
                             Err(e) => {
-                                last_err = Some(anyhow::anyhow!("{url} range body read failed: {e}"));
+                                last_err =
+                                    Some(anyhow::anyhow!("{url} range body read failed: {e}"));
                             }
                         }
                     }
@@ -361,7 +368,10 @@ impl NgdpClient {
                         }
                     },
                     Ok(resp) => {
-                        last_err = Some(anyhow::anyhow!("HTTP {} for {url} ({range_hdr})", resp.status()));
+                        last_err = Some(anyhow::anyhow!(
+                            "HTTP {} for {url} ({range_hdr})",
+                            resp.status()
+                        ));
                     }
                     Err(e) => {
                         last_err = Some(anyhow::anyhow!("{url}: {e}"));
@@ -371,7 +381,8 @@ impl NgdpClient {
             tokio::time::sleep(Duration::from_millis(250 * (attempt + 1))).await;
         }
 
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed range fetch {kind}/{hash} {range_hdr}")))
+        Err(last_err
+            .unwrap_or_else(|| anyhow::anyhow!("failed range fetch {kind}/{hash} {range_hdr}")))
     }
 
     pub async fn fetch_config(&self, hash: &str) -> Result<(Vec<u8>, KvConfig)> {
