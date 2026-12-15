@@ -7,10 +7,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::blte::{decode_blte, encode_blte};
+use crate::blte::{decode_blte_with_keyring, encode_blte};
 use crate::casc::{CascWriter, LocalCascReader, write_build_info};
 use crate::encoding::{EncodingTable, Key16};
+use crate::filter::PathFilter;
 use crate::index::{ArchiveLocation, parse_cdn_index};
+use crate::keyring::Keyring;
 use crate::manifest::{
     DownloadManifest, InstallManifest, evaluate_tag_filter, group_tags_by_type,
 };
@@ -34,6 +36,7 @@ pub struct ResolveOptions {
     pub region: String,
     pub build_config: Option<String>,
     pub cdn_config: Option<String>,
+    pub keyring: Option<PathBuf>,
 }
 
 pub struct ResolvedBuild {
@@ -42,6 +45,7 @@ pub struct ResolvedBuild {
     pub region: String,
     pub version_row: VersionRow,
     pub client: NgdpClient,
+    pub keyring: Option<Arc<Keyring>>,
     pub build_config_hash: String,
     pub build_config_raw: Vec<u8>,
     pub build_config: KvConfig,
@@ -79,6 +83,15 @@ fn second_token(val: &str) -> Option<&str> {
 }
 
 pub async fn resolve_build(opts: &ResolveOptions) -> Result<ResolvedBuild> {
+    let keyring = match &opts.keyring {
+        Some(path) => {
+            let kr = Keyring::from_file(path)?;
+            eprintln!("Loaded {} TACT keys from {}", kr.len(), path.display());
+            Some(Arc::new(kr))
+        }
+        None => None,
+    };
+
     let product_info = match &opts.product_config {
         Some(path) => Some(ProductConfigInfo::from_file(path)?),
         None => None,
@@ -141,7 +154,8 @@ pub async fn resolve_build(opts: &ResolveOptions) -> Result<ResolvedBuild> {
         .fetch_bytes("data", enc_ekey_hex, "")
         .await
         .with_context(|| format!("failed to fetch encoding file {enc_ekey_hex}"))?;
-    let encoding_decoded = decode_blte(&encoding_raw).context("failed to decode encoding BLTE")?;
+    let encoding_decoded = decode_blte_with_keyring(&encoding_raw, keyring.as_deref())
+        .context("failed to decode encoding BLTE")?;
     let encoding = EncodingTable::parse(&encoding_decoded).context("failed to parse encoding table")?;
 
     // Fetch and decode Download manifest if present
@@ -163,7 +177,8 @@ pub async fn resolve_build(opts: &ResolveOptions) -> Result<ResolvedBuild> {
             .fetch_bytes("data", &ekey_hex, "")
             .await
             .with_context(|| format!("failed to fetch download manifest {ekey_hex}"))?;
-        let decoded = decode_blte(&raw).context("failed to decode download manifest BLTE")?;
+        let decoded = decode_blte_with_keyring(&raw, keyring.as_deref())
+            .context("failed to decode download manifest BLTE")?;
         let parsed = DownloadManifest::parse(&decoded).context("failed to parse download manifest")?;
         download_ekey = Some(ek);
         download_raw = Some(raw);
@@ -189,7 +204,8 @@ pub async fn resolve_build(opts: &ResolveOptions) -> Result<ResolvedBuild> {
             .fetch_bytes("data", &ekey_hex, "")
             .await
             .with_context(|| format!("failed to fetch install manifest {ekey_hex}"))?;
-        let decoded = decode_blte(&raw).context("failed to decode install manifest BLTE")?;
+        let decoded = decode_blte_with_keyring(&raw, keyring.as_deref())
+            .context("failed to decode install manifest BLTE")?;
         let parsed = InstallManifest::parse(&decoded).context("failed to parse install manifest")?;
         install_ekey = Some(ek);
         install_raw = Some(raw);
@@ -202,6 +218,7 @@ pub async fn resolve_build(opts: &ResolveOptions) -> Result<ResolvedBuild> {
         region: version_row.region.clone(),
         version_row,
         client,
+        keyring,
         build_config_hash,
         build_config_raw,
         build_config,
@@ -220,7 +237,7 @@ pub async fn resolve_build(opts: &ResolveOptions) -> Result<ResolvedBuild> {
     })
 }
 
-pub fn print_build_info(b: &ResolvedBuild, list_files: bool) {
+pub fn print_build_info(b: &ResolvedBuild, list_files: bool, filter: &PathFilter) {
     println!("Product:          {}", b.product);
     if let Some(pi) = &b.product_info {
         if let Some(name) = &pi.display_name {
@@ -288,9 +305,22 @@ pub fn print_build_info(b: &ResolvedBuild, list_files: bool) {
         for (tt, names) in group_tags_by_type(&inst.tags) {
             println!("  IN Tag Type {tt}: {}", names.join(", "));
         }
+        if !filter.is_empty() {
+            let matched: Vec<_> = inst
+                .entries
+                .iter()
+                .filter(|e| filter.matches(&e.path))
+                .collect();
+            let matched_bytes: u64 = matched.iter().map(|e| e.file_size as u64).sum();
+            println!(
+                "  Filter Matched:   {} entries ({:.2} MiB)",
+                matched.len(),
+                matched_bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
         if list_files {
             println!("\nInstall Files:");
-            for e in &inst.entries {
+            for e in inst.entries.iter().filter(|e| filter.matches(&e.path)) {
                 println!("  {:>10}  {}  ({})", e.file_size, e.path, hex::encode(e.ckey));
             }
         }
@@ -598,6 +628,7 @@ impl PatchStats {
 async fn try_delta_patch(
     client: &NgdpClient,
     ctx: &PatchContext,
+    keyring: Option<&Keyring>,
     target_ckey: &Key16,
     local_extracted_fallback: Option<(&Key16, &[u8])>,
 ) -> Option<(Vec<u8>, u64)> {
@@ -627,7 +658,7 @@ async fn try_delta_patch(
         {
             bytes.to_vec()
         } else if let Some(reader) = &ctx.local_casc
-            && let Ok(Some(bytes)) = reader.read_decoded_by_ckey(&cand.source_ckey)
+            && let Ok(Some(bytes)) = reader.read_decoded_by_ckey(&cand.source_ckey, keyring)
         {
             bytes
         } else {
@@ -662,6 +693,7 @@ pub struct DownloadOptions {
     pub output_dir: PathBuf,
     pub mode: OutputMode,
     pub tags: Vec<String>,
+    pub filter: PathFilter,
     pub concurrency: usize,
     pub verify_md5: bool,
     pub data_dir_override: Option<String>,
@@ -696,7 +728,7 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
 
     // Initialize differential patch context if `--from` was specified
     let patch_ctx: Option<Arc<PatchContext>> = if let Some(from_dir) = &opts.patch_from {
-        let local_casc = LocalCascReader::open(from_dir, &data_dir)?;
+        let local_casc = LocalCascReader::open(from_dir, &data_dir, b.keyring.as_deref())?;
         if let Some(lc) = &local_casc {
             eprintln!(
                 "Loaded local CASC from {}: {} indexed blobs (old encoding: {})",
@@ -801,7 +833,7 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| mask[*i])
+                .filter(|(i, e)| mask[*i] && opts.filter.matches(&e.path))
                 .map(|(_, e)| e.clone())
                 .collect();
 
@@ -846,6 +878,7 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                     let index_map = index_map.clone();
                     let output_dir = output_dir.clone();
                     let patch_ctx = patch_ctx.clone();
+                    let keyring = b.keyring.clone();
                     let pb = pb.clone();
                     async move {
                         let rel = entry.path.trim_start_matches('/');
@@ -862,7 +895,7 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                             // 1. Reuse exact unchanged EKey from local CASC
                             if let Some(reader) = &ctx.local_casc
                                 && let Ok(Some(local_blte)) = reader.read_blte_by_ekey(&ekey)
-                                && let Ok(dec) = decode_blte(&local_blte)
+                                && let Ok(dec) = decode_blte_with_keyring(&local_blte, keyring.as_deref())
                             {
                                 decoded_opt = Some(dec);
                                 if keep_blte_for_casc {
@@ -891,8 +924,14 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                                 let fallback_ref = local_extracted
                                     .as_ref()
                                     .map(|(m, b)| (m, b.as_slice()));
-                                if let Some((patched, patch_dl_size)) =
-                                    try_delta_patch(&client, ctx, &entry.ckey, fallback_ref).await
+                                if let Some((patched, patch_dl_size)) = try_delta_patch(
+                                    &client,
+                                    ctx,
+                                    keyring.as_deref(),
+                                    &entry.ckey,
+                                    fallback_ref,
+                                )
+                                .await
                                 {
                                     let saved = (entry.file_size as u64).saturating_sub(patch_dl_size);
                                     decoded_opt = Some(patched);
@@ -908,7 +947,7 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                                 let blte = fetch_ekey_blte(&client, &archives, &index_map, &ekey)
                                     .await
                                     .with_context(|| format!("fetch failed for '{}'", entry.path))?;
-                                let d = decode_blte(&blte)
+                                let d = decode_blte_with_keyring(&blte, keyring.as_deref())
                                     .with_context(|| format!("BLTE decode failed for '{}'", entry.path))?;
                                 if keep_blte_for_casc {
                                     blte_opt = Some(blte);
@@ -1010,6 +1049,7 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                         let archives = archives.clone();
                         let index_map = index_map.clone();
                         let patch_ctx = patch_ctx.clone();
+                        let keyring = b.keyring.clone();
                         let pb = pb.clone();
                         async move {
                             let mut blte_opt: Option<Vec<u8>> = None;
@@ -1027,8 +1067,14 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                                 // 2. Try ZBSDIFF1 delta via target CKey
                                 if blte_opt.is_none()
                                     && let Some(target_ckey) = ctx.ekey_to_ckey.get(&entry.ekey)
-                                    && let Some((patched, patch_dl_size)) =
-                                        try_delta_patch(&client, ctx, target_ckey, None).await
+                                    && let Some((patched, patch_dl_size)) = try_delta_patch(
+                                        &client,
+                                        ctx,
+                                        keyring.as_deref(),
+                                        target_ckey,
+                                        None,
+                                    )
+                                    .await
                                     && let Ok(reencoded) = encode_blte(&patched)
                                 {
                                     let saved = entry.file_size.saturating_sub(patch_dl_size);

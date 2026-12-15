@@ -4,8 +4,9 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::blte::decode_blte;
+use crate::blte::decode_blte_with_keyring;
 use crate::encoding::{EncodingTable, Key16};
+use crate::keyring::Keyring;
 use crate::ngdp::{parse_bpsv, parse_kv_config};
 
 const MAX_DATA_FILE_SIZE: u64 = 0x4000_0000; // 1 GiB per data.NNN segment
@@ -282,7 +283,11 @@ pub struct LocalCascReader {
 
 impl LocalCascReader {
     /// Attempt to open an existing local CASC store under `base_dir` (checks `preferred_data_dir`, `data/casc`, and `Data`).
-    pub fn open(base_dir: &Path, preferred_data_dir: &str) -> Result<Option<Self>> {
+    pub fn open(
+        base_dir: &Path,
+        preferred_data_dir: &str,
+        keyring: Option<&Keyring>,
+    ) -> Result<Option<Self>> {
         let candidates = [
             base_dir.join(preferred_data_dir),
             base_dir.join("data/casc"),
@@ -427,7 +432,7 @@ impl LocalCascReader {
                             let mut ek = [0u8; 16];
                             ek.copy_from_slice(&ek_bytes);
                             if let Ok(Some(enc_blte)) = reader.read_blte_by_ekey(&ek)
-                                && let Ok(enc_dec) = decode_blte(&enc_blte)
+                                && let Ok(enc_dec) = decode_blte_with_keyring(&enc_blte, keyring)
                                 && let Ok(table) = EncodingTable::parse(&enc_dec)
                             {
                                 reader.old_encoding = Some(table);
@@ -482,7 +487,11 @@ impl LocalCascReader {
     }
 
     /// Read and BLTE-decode an old file by its Content Key (CKey) using the old build's encoding table.
-    pub fn read_decoded_by_ckey(&self, ckey: &Key16) -> Result<Option<Vec<u8>>> {
+    pub fn read_decoded_by_ckey(
+        &self,
+        ckey: &Key16,
+        keyring: Option<&Keyring>,
+    ) -> Result<Option<Vec<u8>>> {
         let Some(enc) = &self.old_encoding else {
             return Ok(None);
         };
@@ -491,7 +500,7 @@ impl LocalCascReader {
         };
         for ek in &entry.ekeys {
             if let Some(blte) = self.read_blte_by_ekey(ek)? {
-                return Ok(Some(decode_blte(&blte)?));
+                return Ok(Some(decode_blte_with_keyring(&blte, keyring)?));
             }
         }
         Ok(None)

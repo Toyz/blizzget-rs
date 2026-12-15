@@ -2,7 +2,9 @@ mod blte;
 mod casc;
 mod downloader;
 mod encoding;
+mod filter;
 mod index;
+mod keyring;
 mod manifest;
 mod ngdp;
 mod patch;
@@ -14,6 +16,7 @@ use std::path::PathBuf;
 use crate::downloader::{
     DownloadOptions, OutputMode, ResolveOptions, download_build, print_build_info, resolve_build,
 };
+use crate::filter::PathFilter;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -50,7 +53,15 @@ enum Commands {
         #[arg(long)]
         cdn_config: Option<String>,
 
-        /// List all files in the Install manifest
+        /// Optional TACT keyring file (key_name:hex_key or space/CSV separated) for encrypted manifests
+        #[arg(long)]
+        keyring: Option<PathBuf>,
+
+        /// Filter listed Install files by glob (e.g. '*.exe', 'data/config/**') or regex ('re:^data/.*')
+        #[arg(short, long, value_delimiter = ',')]
+        filter: Vec<String>,
+
+        /// List matching files in the Install manifest
         #[arg(short, long)]
         list_files: bool,
     },
@@ -80,6 +91,14 @@ enum Commands {
         /// Comma-separated tag filter (e.g. Windows,x86_64,enUS). Omit to download all tags.
         #[arg(short, long, value_delimiter = ',')]
         tags: Vec<String>,
+
+        /// Filter Install files by glob (e.g. '*.exe', 'data/config/**') or regex ('re:^data/.*'); pair with --mode extract for targeted pulls
+        #[arg(short, long, value_delimiter = ',')]
+        filter: Vec<String>,
+
+        /// Optional TACT keyring file (key_name:hex_key or space/CSV separated) for decrypting BLTE E-chunks
+        #[arg(long)]
+        keyring: Option<PathBuf>,
 
         /// Maximum concurrent HTTP requests
         #[arg(short = 'j', long, default_value_t = 16)]
@@ -118,17 +137,21 @@ async fn main() -> Result<()> {
             region,
             build_config,
             cdn_config,
+            keyring,
+            filter,
             list_files,
         } => {
+            let path_filter = PathFilter::compile(&filter)?;
             let opts = ResolveOptions {
                 product,
                 product_config,
                 region,
                 build_config,
                 cdn_config,
+                keyring,
             };
             let resolved = resolve_build(&opts).await?;
-            print_build_info(&resolved, list_files);
+            print_build_info(&resolved, list_files, &path_filter);
         }
         Commands::Download {
             product,
@@ -137,6 +160,8 @@ async fn main() -> Result<()> {
             output,
             mode,
             tags,
+            filter,
+            keyring,
             concurrency,
             build_config,
             cdn_config,
@@ -144,20 +169,23 @@ async fn main() -> Result<()> {
             no_verify,
             from,
         } => {
+            let path_filter = PathFilter::compile(&filter)?;
             let resolve_opts = ResolveOptions {
                 product,
                 product_config,
                 region,
                 build_config,
                 cdn_config,
+                keyring,
             };
             let resolved = resolve_build(&resolve_opts).await?;
-            print_build_info(&resolved, false);
+            print_build_info(&resolved, false, &path_filter);
             println!();
             let dl_opts = DownloadOptions {
                 output_dir: output,
                 mode,
                 tags,
+                filter: path_filter,
                 concurrency: concurrency.max(1),
                 verify_md5: !no_verify,
                 data_dir_override: data_dir,

@@ -5,6 +5,8 @@ use flate2::write::ZlibEncoder;
 use md5::{Digest, Md5};
 use std::io::{Read, Write};
 
+use crate::keyring::{Keyring, salsa20_xor};
+
 #[derive(Debug, Clone)]
 pub struct ChunkInfo {
     pub comp_size: usize,
@@ -12,8 +14,13 @@ pub struct ChunkInfo {
     pub checksum: [u8; 16],
 }
 
-/// Decode a BLTE-encoded buffer into raw bytes.
+/// Decode a BLTE-encoded buffer into raw bytes (without decryption keys).
 pub fn decode_blte(data: &[u8]) -> Result<Vec<u8>> {
+    decode_blte_with_keyring(data, None)
+}
+
+/// Decode a BLTE-encoded buffer into raw bytes, optionally decrypting `E` chunks using `keyring`.
+pub fn decode_blte_with_keyring(data: &[u8], keyring: Option<&Keyring>) -> Result<Vec<u8>> {
     if data.len() < 8 || &data[0..4] != b"BLTE" {
         bail!("invalid BLTE magic");
     }
@@ -22,7 +29,7 @@ pub fn decode_blte(data: &[u8]) -> Result<Vec<u8>> {
 
     if header_size == 0 {
         let mut out = Vec::new();
-        decode_chunk(&data[8..], None, &mut out)?;
+        decode_chunk(&data[8..], 0, None, keyring, &mut out)?;
         return Ok(out);
     }
 
@@ -86,14 +93,20 @@ pub fn decode_blte(data: &[u8]) -> Result<Vec<u8>> {
             }
         }
 
-        decode_chunk(slice, Some(chunk.decomp_size), &mut out)
+        decode_chunk(slice, idx, Some(chunk.decomp_size), keyring, &mut out)
             .with_context(|| format!("failed to decode BLTE chunk {idx}"))?;
     }
 
     Ok(out)
 }
 
-fn decode_chunk(chunk: &[u8], expected_len: Option<usize>, out: &mut Vec<u8>) -> Result<()> {
+fn decode_chunk(
+    chunk: &[u8],
+    chunk_idx: usize,
+    expected_len: Option<usize>,
+    keyring: Option<&Keyring>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     if chunk.is_empty() {
         bail!("empty BLTE chunk");
     }
@@ -124,22 +137,47 @@ fn decode_chunk(chunk: &[u8], expected_len: Option<usize>, out: &mut Vec<u8>) ->
             Ok(())
         }
         b'F' => {
-            let nested = decode_blte(&chunk[1..])?;
+            let nested = decode_blte_with_keyring(&chunk[1..], keyring)?;
             out.extend_from_slice(&nested);
             Ok(())
         }
         b'E' => {
-            let key_info = if chunk.len() >= 2 {
-                let key_name_len = chunk[1] as usize;
-                if chunk.len() >= 2 + key_name_len {
-                    hex::encode(&chunk[2..2 + key_name_len])
-                } else {
-                    "unknown".to_string()
-                }
-            } else {
-                "unknown".to_string()
+            if chunk.len() < 2 {
+                bail!("truncated encrypted BLTE chunk");
+            }
+            let key_name_len = chunk[1] as usize;
+            if key_name_len != 8 || chunk.len() < 2 + key_name_len + 1 {
+                bail!("unsupported encrypted BLTE key_name_len={key_name_len}");
+            }
+            let key_name = u64::from_le_bytes(chunk[2..10].try_into().unwrap());
+            let iv_len = chunk[10] as usize;
+            if (iv_len != 4 && iv_len != 8) || chunk.len() < 11 + iv_len + 1 {
+                bail!("unsupported encrypted BLTE iv_len={iv_len}");
+            }
+            let mut iv = [0u8; 8];
+            iv[..iv_len].copy_from_slice(&chunk[11..11 + iv_len]);
+            let enc_type = chunk[11 + iv_len];
+            let ciphertext = &chunk[12 + iv_len..];
+
+            let key = keyring.and_then(|kr| kr.get(key_name)).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "encrypted BLTE chunk (missing key {key_name:016X}; pass --keyring <file>)"
+                )
+            })?;
+
+            // XOR 32-bit little-endian chunk index into first 4 bytes of IV
+            let idx_bytes = (chunk_idx as u32).to_le_bytes();
+            for i in 0..4 {
+                iv[i] ^= idx_bytes[i];
+            }
+
+            let decrypted = match enc_type {
+                b'S' => salsa20_xor(key, &iv, ciphertext),
+                b'A' => bail!("unsupported legacy ARC4 BLTE encryption (key {key_name:016X})"),
+                other => bail!("unsupported BLTE encryption type 0x{other:02x}"),
             };
-            bail!("encrypted BLTE chunk (key name: {key_info})");
+
+            decode_chunk(&decrypted, chunk_idx, expected_len, keyring, out)
         }
         mode => bail!("unsupported BLTE compression mode: 0x{mode:02x} ({})", mode as char),
     }
@@ -247,5 +285,61 @@ mod tests {
         buf.extend_from_slice(&c2);
 
         assert_eq!(decode_blte(&buf).unwrap(), b"part1-part2");
+    }
+
+    #[test]
+    fn decodes_salsa20_encrypted_blte_chunk_with_chunk_index_iv() {
+        let key_name: u64 = 0xE6DE529515D5322E;
+        let key = [
+            0x1D, 0x58, 0x84, 0x6A, 0x1C, 0x87, 0x1B, 0xA0, 0x8C, 0x2E, 0xCD, 0x7B, 0x32, 0xFA,
+            0xCA, 0x41,
+        ];
+        let mut kr = Keyring::default();
+        kr.insert(key_name, key);
+
+        // Chunk 0: plain raw chunk ("prefix-")
+        let mut c0 = vec![b'N'];
+        c0.extend_from_slice(b"prefix-");
+
+        // Chunk 1: Salsa20-encrypted zlib chunk ("secret payload") with chunk_idx=1 mixed into IV
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"secret payload").unwrap();
+        let mut inner = vec![b'Z'];
+        inner.extend_from_slice(&enc.finish().unwrap());
+
+        let raw_iv4 = [0x11u8, 0x22, 0x33, 0x44];
+        let mut mixed_iv = [0x11u8, 0x22, 0x33, 0x44, 0, 0, 0, 0];
+        mixed_iv[0] ^= 1; // chunk_idx = 1 (little-endian)
+        let ciphertext = salsa20_xor(&key, &mixed_iv, &inner);
+
+        let mut c1 = vec![b'E', 8];
+        c1.extend_from_slice(&key_name.to_le_bytes());
+        c1.push(4);
+        c1.extend_from_slice(&raw_iv4);
+        c1.push(b'S');
+        c1.extend_from_slice(&ciphertext);
+
+        let header_size: u32 = 12 + 2 * 24;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"BLTE");
+        buf.extend_from_slice(&header_size.to_be_bytes());
+        buf.push(0x0F);
+        buf.extend_from_slice(&[0, 0, 2]);
+        for (c, ulen) in [(&c0, 7u32), (&c1, 14u32)] {
+            buf.extend_from_slice(&(c.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&ulen.to_be_bytes());
+            let hash: [u8; 16] = Md5::digest(c).into();
+            buf.extend_from_slice(&hash);
+        }
+        buf.extend_from_slice(&c0);
+        buf.extend_from_slice(&c1);
+
+        // Without keyring -> clear error citing key name
+        let err = decode_blte(&buf).unwrap_err().to_string();
+        assert!(format!("{err:#}").contains("chunk 1"));
+
+        // With keyring -> full decrypted output
+        let decoded = decode_blte_with_keyring(&buf, Some(&kr)).unwrap();
+        assert_eq!(decoded, b"prefix-secret payload");
     }
 }
