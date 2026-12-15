@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, bail};
+use flate2::Compression;
 use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
 use md5::{Digest, Md5};
-use std::io::Read;
+use std::io::{Read, Write};
 
 #[derive(Debug, Clone)]
 pub struct ChunkInfo {
@@ -141,6 +143,60 @@ fn decode_chunk(chunk: &[u8], expected_len: Option<usize>, out: &mut Vec<u8>) ->
         }
         mode => bail!("unsupported BLTE compression mode: 0x{mode:02x} ({})", mode as char),
     }
+}
+
+/// Encode raw bytes into a standard 256 KiB zlib-chunked BLTE blob.
+pub fn encode_blte(raw: &[u8]) -> Result<Vec<u8>> {
+    const CHUNK_SIZE: usize = 256 * 1024;
+
+    if raw.is_empty() {
+        return Ok(b"BLTE\0\0\0\0N".to_vec());
+    }
+
+    let chunks: Vec<&[u8]> = raw.chunks(CHUNK_SIZE).collect();
+    if chunks.len() > 0x00FF_FFFF {
+        bail!("file too large for BLTE chunk count ({})", chunks.len());
+    }
+
+    let mut encoded_chunks: Vec<(Vec<u8>, u32, [u8; 16])> = Vec::with_capacity(chunks.len());
+    for slice in chunks {
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(slice)?;
+        let compressed = z.finish()?;
+
+        let mut chunk_buf = Vec::with_capacity(1 + compressed.len());
+        if compressed.len() < slice.len() {
+            chunk_buf.push(b'Z');
+            chunk_buf.extend_from_slice(&compressed);
+        } else {
+            chunk_buf.push(b'N');
+            chunk_buf.extend_from_slice(slice);
+        }
+        let checksum: [u8; 16] = Md5::digest(&chunk_buf).into();
+        encoded_chunks.push((chunk_buf, slice.len() as u32, checksum));
+    }
+
+    let header_size = (12 + encoded_chunks.len() * 24) as u32;
+    let total_payload: usize = encoded_chunks.iter().map(|(c, _, _)| c.len()).sum();
+    let mut out = Vec::with_capacity(header_size as usize + total_payload);
+    out.extend_from_slice(b"BLTE");
+    out.extend_from_slice(&header_size.to_be_bytes());
+    out.push(0x0F);
+    let n = encoded_chunks.len();
+    out.push(((n >> 16) & 0xFF) as u8);
+    out.push(((n >> 8) & 0xFF) as u8);
+    out.push((n & 0xFF) as u8);
+
+    for (c, ulen, hash) in &encoded_chunks {
+        out.extend_from_slice(&(c.len() as u32).to_be_bytes());
+        out.extend_from_slice(&ulen.to_be_bytes());
+        out.extend_from_slice(hash);
+    }
+    for (c, _, _) in encoded_chunks {
+        out.extend_from_slice(&c);
+    }
+
+    Ok(out)
 }
 
 #[cfg(test)]

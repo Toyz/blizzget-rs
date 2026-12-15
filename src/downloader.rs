@@ -7,14 +7,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::blte::decode_blte;
-use crate::casc::{CascWriter, write_build_info};
+use crate::blte::{decode_blte, encode_blte};
+use crate::casc::{CascWriter, LocalCascReader, write_build_info};
 use crate::encoding::{EncodingTable, Key16};
 use crate::index::{ArchiveLocation, parse_cdn_index};
 use crate::manifest::{
     DownloadManifest, InstallManifest, evaluate_tag_filter, group_tags_by_type,
 };
 use crate::ngdp::{KvConfig, NgdpClient, ProductConfigInfo, VersionRow};
+use crate::patch::{PatchManifest, apply_zbsdiff1};
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum OutputMode {
@@ -243,6 +244,9 @@ pub fn print_build_info(b: &ResolvedBuild, list_files: bool) {
     }
     println!("BuildConfig:      {}", b.build_config_hash);
     println!("CDNConfig:        {}", b.cdn_config_hash);
+    if let Some(patch_hash) = b.build_config.get("patch") {
+        println!("PatchManifest:    {patch_hash}");
+    }
     println!("ProductConfig:    {}", b.version_row.product_config);
     println!(
         "KeyRing:          {}",
@@ -297,6 +301,7 @@ async fn load_cdn_indices(
     b: &ResolvedBuild,
     concurrency: usize,
     save_indices_to: Option<&CascWriter>,
+    local_casc: Option<&LocalCascReader>,
 ) -> Result<(Vec<String>, HashMap<Key16, ArchiveLocation>)> {
     let archives: Vec<String> = b
         .cdn_config
@@ -311,48 +316,160 @@ async fn load_cdn_indices(
     if let Some(group_hash) = b.cdn_config.get("archive-group").map(|s| first_token(s))
         && !group_hash.is_empty()
     {
-        match b.client.fetch_bytes("data", group_hash, ".index").await {
-            Ok(bytes) => {
-                match parse_cdn_index(&bytes, None, &mut index_map) {
-                    Ok(count) => {
-                        eprintln!("Loaded archive-group index ({group_hash}): {count} entries");
-                        if let Some(cw) = save_indices_to {
-                            let _ = cw.write_cdn_index(group_hash, &bytes);
-                        }
-                        loaded_group = true;
+        let group_bytes = local_casc
+            .and_then(|lc| lc.read_cached_cdn_index(group_hash))
+            .or_else(|| None);
+        let fetched = match group_bytes {
+            Some(bytes) => Ok(bytes),
+            None => b.client.fetch_bytes("data", group_hash, ".index").await,
+        };
+        if let Ok(bytes) = fetched {
+            match parse_cdn_index(&bytes, None, &mut index_map) {
+                Ok(count) => {
+                    eprintln!("Loaded archive-group index ({group_hash}): {count} entries");
+                    if let Some(cw) = save_indices_to {
+                        let _ = cw.write_cdn_index(group_hash, &bytes);
                     }
-                    Err(e) => {
-                        eprintln!("archive-group index parse failed ({e}), falling back to per-archive indices...");
+                    loaded_group = true;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "archive-group index parse failed ({e}), falling back to per-archive indices..."
+                    );
+                }
+            }
+        }
+    }
+
+    if !loaded_group && !archives.is_empty() {
+        let mut to_fetch = Vec::new();
+        let mut total_entries = 0usize;
+        let mut cached_count = 0usize;
+
+        for (idx, hash) in archives.iter().enumerate() {
+            if let Some(bytes) = local_casc.and_then(|lc| lc.read_cached_cdn_index(hash)) {
+                if let Some(cw) = save_indices_to {
+                    let _ = cw.write_cdn_index(hash, &bytes);
+                }
+                if let Ok(n) = parse_cdn_index(&bytes, Some(idx), &mut index_map) {
+                    total_entries += n;
+                    cached_count += 1;
+                    continue;
+                }
+            }
+            to_fetch.push((idx, hash.clone()));
+        }
+
+        if !to_fetch.is_empty() {
+            let pb = ProgressBar::new(to_fetch.len() as u64);
+            pb.set_style(
+                ProgressStyle::with_template(
+                    "{msg} [{bar:40.cyan/blue}] {pos}/{len} ({eta})",
+                )?
+                .progress_chars("=> "),
+            );
+            pb.set_message("Loading CDN indices");
+
+            let client = b.client.clone();
+            let results: Vec<(usize, String, Result<Vec<u8>>)> = stream::iter(to_fetch)
+                .map(|(i, h)| {
+                    let c = client.clone();
+                    let pb = pb.clone();
+                    async move {
+                        let res = c.fetch_bytes("data", &h, ".index").await;
+                        pb.inc(1);
+                        (i, h, res)
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .collect()
+                .await;
+            pb.finish_and_clear();
+
+            for (idx, hash, res) in results {
+                if let Ok(bytes) = res {
+                    if let Some(cw) = save_indices_to {
+                        let _ = cw.write_cdn_index(&hash, &bytes);
+                    }
+                    if let Ok(n) = parse_cdn_index(&bytes, Some(idx), &mut index_map) {
+                        total_entries += n;
                     }
                 }
             }
-            Err(_) => {
-                // Not all CDNs serve archive-group; fall back to individual archive indices.
+        }
+        eprintln!(
+            "Loaded {} archive indices ({cached_count} cached locally, {total_entries} indexed entries)",
+            archives.len()
+        );
+    }
+
+    // Optional file-index for loose files
+    if let Some(fi_hash) = b.cdn_config.get("file-index").map(|s| first_token(s))
+        && !fi_hash.is_empty()
+    {
+        let fetched = match local_casc.and_then(|lc| lc.read_cached_cdn_index(fi_hash)) {
+            Some(bytes) => Ok(bytes),
+            None => b.client.fetch_bytes("data", fi_hash, ".index").await,
+        };
+        if let Ok(bytes) = fetched {
+            if let Some(cw) = save_indices_to {
+                let _ = cw.write_cdn_index(fi_hash, &bytes);
+            }
+            if let Ok(n) = parse_cdn_index(&bytes, None, &mut index_map) {
+                eprintln!("Loaded file-index ({fi_hash}): {n} loose entries");
             }
         }
+    }
+
+    Ok((archives, index_map))
+}
+
+async fn load_patch_indices(
+    b: &ResolvedBuild,
+    concurrency: usize,
+) -> Result<(Vec<String>, HashMap<Key16, ArchiveLocation>)> {
+    let archives: Vec<String> = b
+        .cdn_config
+        .get("patch-archives")
+        .map(|s| s.split_whitespace().map(|x| x.to_string()).collect())
+        .unwrap_or_default();
+
+    let mut index_map: HashMap<Key16, ArchiveLocation> = HashMap::new();
+
+    let mut loaded_group = false;
+    if let Some(group_hash) = b
+        .cdn_config
+        .get("patch-archive-group")
+        .map(|s| first_token(s))
+        && !group_hash.is_empty()
+        && let Ok(bytes) = b.client.fetch_bytes("patch", group_hash, ".index").await
+        && let Ok(count) = parse_cdn_index(&bytes, None, &mut index_map)
+    {
+        eprintln!("Loaded patch-archive-group index ({group_hash}): {count} entries");
+        loaded_group = true;
     }
 
     if !loaded_group && !archives.is_empty() {
         let pb = ProgressBar::new(archives.len() as u64);
         pb.set_style(
             ProgressStyle::with_template(
-                "{msg} [{bar:40.cyan/blue}] {pos}/{len} ({eta})",
+                "{msg} [{bar:40.magenta/blue}] {pos}/{len} ({eta})",
             )?
             .progress_chars("=> "),
         );
-        pb.set_message("Loading CDN indices");
+        pb.set_message("Loading patch indices");
 
         let client = b.client.clone();
-        let results: Vec<(usize, String, Result<Vec<u8>>)> = stream::iter(
+        let results: Vec<(usize, Result<Vec<u8>>)> = stream::iter(
             archives.iter().enumerate().map(|(i, h)| (i, h.clone())),
         )
         .map(|(i, h)| {
             let c = client.clone();
             let pb = pb.clone();
             async move {
-                let res = c.fetch_bytes("data", &h, ".index").await;
+                let res = c.fetch_bytes("patch", &h, ".index").await;
                 pb.inc(1);
-                (i, h, res)
+                (i, res)
             }
         })
         .buffer_unordered(concurrency)
@@ -361,33 +478,25 @@ async fn load_cdn_indices(
         pb.finish_and_clear();
 
         let mut total_entries = 0usize;
-        for (idx, hash, res) in results {
-            if let Ok(bytes) = res {
-                if let Some(cw) = save_indices_to {
-                    let _ = cw.write_cdn_index(&hash, &bytes);
-                }
-                if let Ok(n) = parse_cdn_index(&bytes, Some(idx), &mut index_map) {
-                    total_entries += n;
-                }
+        for (idx, res) in results {
+            if let Ok(bytes) = res
+                && let Ok(n) = parse_cdn_index(&bytes, Some(idx), &mut index_map)
+            {
+                total_entries += n;
             }
         }
         eprintln!(
-            "Loaded {} archive indices ({total_entries} indexed entries)",
+            "Loaded {} patch archive indices ({total_entries} indexed entries)",
             archives.len()
         );
     }
 
-    // Optional file-index for loose files
-    if let Some(fi_hash) = b.cdn_config.get("file-index").map(|s| first_token(s))
-        && !fi_hash.is_empty()
-        && let Ok(bytes) = b.client.fetch_bytes("data", fi_hash, ".index").await
+    if let Some(pfi_hash) = b.cdn_config.get("patch-file-index").map(|s| first_token(s))
+        && !pfi_hash.is_empty()
+        && let Ok(bytes) = b.client.fetch_bytes("patch", pfi_hash, ".index").await
+        && let Ok(n) = parse_cdn_index(&bytes, None, &mut index_map)
     {
-        if let Some(cw) = save_indices_to {
-            let _ = cw.write_cdn_index(fi_hash, &bytes);
-        }
-        if let Ok(n) = parse_cdn_index(&bytes, None, &mut index_map) {
-            eprintln!("Loaded file-index ({fi_hash}): {n} loose entries");
-        }
+        eprintln!("Loaded patch-file-index ({pfi_hash}): {n} loose entries");
     }
 
     Ok((archives, index_map))
@@ -411,6 +520,144 @@ async fn fetch_ekey_blte(
     client.fetch_bytes("data", &hash_hex, "").await
 }
 
+async fn fetch_patch_blob(
+    client: &NgdpClient,
+    patch_archives: &[String],
+    patch_index_map: &HashMap<Key16, ArchiveLocation>,
+    patch_ekey: &Key16,
+) -> Result<Vec<u8>> {
+    if let Some(loc) = patch_index_map.get(patch_ekey)
+        && let Some(a_idx) = loc.archive_idx
+        && let Some(archive_hash) = patch_archives.get(a_idx)
+    {
+        return client
+            .fetch_range_kind("patch", archive_hash, loc.offset, loc.size)
+            .await;
+    }
+
+    let hash_hex = hex::encode(patch_ekey);
+    client.fetch_bytes("patch", &hash_hex, "").await
+}
+
+struct PatchContext {
+    from_dir: PathBuf,
+    local_casc: Option<LocalCascReader>,
+    manifest: Option<PatchManifest>,
+    patch_archives: Vec<String>,
+    patch_index_map: HashMap<Key16, ArchiveLocation>,
+    ekey_to_ckey: HashMap<Key16, Key16>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AcquireOrigin {
+    LocalReuse,
+    DeltaPatched { saved_bytes: u64 },
+    FullDownload,
+}
+
+#[derive(Default)]
+struct PatchStats {
+    reused: usize,
+    reused_bytes: u64,
+    delta_patched: usize,
+    delta_saved_bytes: u64,
+    full_downloads: usize,
+}
+
+impl PatchStats {
+    fn record(&mut self, origin: AcquireOrigin, logical_size: u64) {
+        match origin {
+            AcquireOrigin::LocalReuse => {
+                self.reused += 1;
+                self.reused_bytes += logical_size;
+            }
+            AcquireOrigin::DeltaPatched { saved_bytes } => {
+                self.delta_patched += 1;
+                self.delta_saved_bytes += saved_bytes;
+            }
+            AcquireOrigin::FullDownload => {
+                self.full_downloads += 1;
+            }
+        }
+    }
+
+    fn print_summary(&self) {
+        eprintln!(
+            "Differential stats: {} reused locally ({:.2} MiB skipped), {} delta-patched ({:.2} MiB saved), {} full CDN downloads",
+            self.reused,
+            self.reused_bytes as f64 / (1024.0 * 1024.0),
+            self.delta_patched,
+            self.delta_saved_bytes as f64 / (1024.0 * 1024.0),
+            self.full_downloads,
+        );
+    }
+}
+
+/// Try applying a ZBSDIFF1 delta from `PatchContext` to reconstruct `target_ckey`.
+/// Returns `Some((patched_decoded_bytes, patch_download_size))` if successful and MD5-verified.
+async fn try_delta_patch(
+    client: &NgdpClient,
+    ctx: &PatchContext,
+    target_ckey: &Key16,
+    local_extracted_fallback: Option<(&Key16, &[u8])>,
+) -> Option<(Vec<u8>, u64)> {
+    let manifest = ctx.manifest.as_ref()?;
+    let candidates = manifest.entries.get(target_ckey)?;
+
+    // Prefer the smallest delta whose source_ckey is available locally.
+    let mut matching: Vec<_> = candidates
+        .iter()
+        .filter(|c| {
+            let in_casc = ctx
+                .local_casc
+                .as_ref()
+                .map(|r| r.has_ckey(&c.source_ckey))
+                .unwrap_or(false);
+            let in_extracted = local_extracted_fallback
+                .map(|(md5, _)| *md5 == c.source_ckey)
+                .unwrap_or(false);
+            in_casc || in_extracted
+        })
+        .collect();
+    matching.sort_by_key(|c| c.patch_size);
+
+    for cand in matching {
+        let old_decoded = if let Some((md5, bytes)) = local_extracted_fallback
+            && *md5 == cand.source_ckey
+        {
+            bytes.to_vec()
+        } else if let Some(reader) = &ctx.local_casc
+            && let Ok(Some(bytes)) = reader.read_decoded_by_ckey(&cand.source_ckey)
+        {
+            bytes
+        } else {
+            continue;
+        };
+
+        let Ok(patch_blob) = fetch_patch_blob(
+            client,
+            &ctx.patch_archives,
+            &ctx.patch_index_map,
+            &cand.patch_ekey,
+        )
+        .await
+        else {
+            continue;
+        };
+
+        let Ok(patched) = apply_zbsdiff1(&old_decoded, &patch_blob) else {
+            continue;
+        };
+
+        let actual_md5: [u8; 16] = Md5::digest(&patched).into();
+        if actual_md5 == *target_ckey {
+            return Some((patched, patch_blob.len() as u64));
+        }
+    }
+
+    None
+}
+
 pub struct DownloadOptions {
     pub output_dir: PathBuf,
     pub mode: OutputMode,
@@ -418,11 +665,25 @@ pub struct DownloadOptions {
     pub concurrency: usize,
     pub verify_md5: bool,
     pub data_dir_override: Option<String>,
+    pub patch_from: Option<PathBuf>,
 }
 
 pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result<()> {
-    fs::create_dir_all(&opts.output_dir)
-        .with_context(|| format!("failed to create output directory {}", opts.output_dir.display()))?;
+    if let Some(from_dir) = &opts.patch_from {
+        let from_canon = fs::canonicalize(from_dir)
+            .with_context(|| format!("--from directory not found: {}", from_dir.display()))?;
+        fs::create_dir_all(&opts.output_dir).with_context(|| {
+            format!("failed to create output directory {}", opts.output_dir.display())
+        })?;
+        let out_canon = fs::canonicalize(&opts.output_dir)?;
+        if from_canon == out_canon {
+            bail!("--from and --output must be different directories so the source install is preserved");
+        }
+    } else {
+        fs::create_dir_all(&opts.output_dir).with_context(|| {
+            format!("failed to create output directory {}", opts.output_dir.display())
+        })?;
+    }
 
     let do_extract = matches!(opts.mode, OutputMode::Extract | OutputMode::Both);
     let do_casc = matches!(opts.mode, OutputMode::Casc | OutputMode::Both);
@@ -432,6 +693,71 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
         .clone()
         .or_else(|| b.product_info.as_ref().map(|p| p.data_dir.clone()))
         .unwrap_or_else(|| "Data".to_string());
+
+    // Initialize differential patch context if `--from` was specified
+    let patch_ctx: Option<Arc<PatchContext>> = if let Some(from_dir) = &opts.patch_from {
+        let local_casc = LocalCascReader::open(from_dir, &data_dir)?;
+        if let Some(lc) = &local_casc {
+            eprintln!(
+                "Loaded local CASC from {}: {} indexed blobs (old encoding: {})",
+                from_dir.display(),
+                lc.entry_count(),
+                if lc.has_old_encoding() { "yes" } else { "no" }
+            );
+        } else {
+            eprintln!(
+                "No CASC store found under {}; will reuse/patch matching extracted files",
+                from_dir.display()
+            );
+        }
+
+        let mut manifest = None;
+        let mut patch_archives = Vec::new();
+        let mut patch_index_map = HashMap::new();
+        if let Some(patch_hash) = b.build_config.get("patch").map(|s| first_token(s))
+            && !patch_hash.is_empty()
+        {
+            match b.client.fetch_bytes("patch", patch_hash, "").await {
+                Ok(raw_pa) => match PatchManifest::parse(&raw_pa) {
+                    Ok(pa) => {
+                        eprintln!(
+                            "Loaded PA v{} patch manifest ({patch_hash}): {} patchable targets",
+                            pa.version,
+                            pa.entries.len()
+                        );
+                        manifest = Some(pa);
+                        let (pa_arch, pa_idx) = load_patch_indices(b, opts.concurrency).await?;
+                        patch_archives = pa_arch;
+                        patch_index_map = pa_idx;
+                    }
+                    Err(e) => eprintln!("Warning: failed to parse PA manifest {patch_hash}: {e}"),
+                },
+                Err(e) => eprintln!("Warning: failed to fetch PA manifest {patch_hash}: {e}"),
+            }
+        } else {
+            eprintln!("Target build has no PA patch manifest; will reuse unchanged local blobs and fetch new files.");
+        }
+
+        let mut ekey_to_ckey = HashMap::with_capacity(b.encoding.ckey_map.len());
+        for (ckey, entry) in &b.encoding.ckey_map {
+            for ek in &entry.ekeys {
+                ekey_to_ckey.insert(*ek, *ckey);
+            }
+        }
+
+        Some(Arc::new(PatchContext {
+            from_dir: from_dir.clone(),
+            local_casc,
+            manifest,
+            patch_archives,
+            patch_index_map,
+            ekey_to_ckey,
+        }))
+    } else {
+        None
+    };
+
+    let mut patch_stats = PatchStats::default();
 
     let mut casc_writer = if do_casc {
         let mut cw = CascWriter::new(&opts.output_dir, &data_dir)?;
@@ -449,8 +775,9 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
         None
     };
 
+    let local_casc_ref = patch_ctx.as_ref().and_then(|c| c.local_casc.as_ref());
     let (archives, index_map) =
-        load_cdn_indices(b, opts.concurrency, casc_writer.as_ref()).await?;
+        load_cdn_indices(b, opts.concurrency, casc_writer.as_ref(), local_casc_ref).await?;
     let archives = Arc::new(archives);
     let index_map = Arc::new(index_map);
 
@@ -518,13 +845,77 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                     let archives = archives.clone();
                     let index_map = index_map.clone();
                     let output_dir = output_dir.clone();
+                    let patch_ctx = patch_ctx.clone();
                     let pb = pb.clone();
                     async move {
-                        let blte = fetch_ekey_blte(&client, &archives, &index_map, &ekey)
-                            .await
-                            .with_context(|| format!("fetch failed for '{}'", entry.path))?;
-                        let decoded = decode_blte(&blte)
-                            .with_context(|| format!("BLTE decode failed for '{}'", entry.path))?;
+                        let rel = entry.path.trim_start_matches('/');
+                        let dest = output_dir.join(rel);
+                        if !dest.starts_with(&output_dir) {
+                            bail!("unsafe install path '{}'", entry.path);
+                        }
+
+                        let mut decoded_opt: Option<Vec<u8>> = None;
+                        let mut blte_opt: Option<Vec<u8>> = None;
+                        let mut origin = AcquireOrigin::FullDownload;
+
+                        if let Some(ctx) = &patch_ctx {
+                            // 1. Reuse exact unchanged EKey from local CASC
+                            if let Some(reader) = &ctx.local_casc
+                                && let Ok(Some(local_blte)) = reader.read_blte_by_ekey(&ekey)
+                                && let Ok(dec) = decode_blte(&local_blte)
+                            {
+                                decoded_opt = Some(dec);
+                                if keep_blte_for_casc {
+                                    blte_opt = Some(local_blte);
+                                }
+                                origin = AcquireOrigin::LocalReuse;
+                            }
+
+                            // 2. Check existing extracted file at `<from_dir>/<rel>`
+                            let mut local_extracted: Option<(Key16, Vec<u8>)> = None;
+                            if decoded_opt.is_none() {
+                                let src_path = ctx.from_dir.join(rel);
+                                if let Ok(existing) = fs::read(&src_path) {
+                                    let existing_md5: Key16 = Md5::digest(&existing).into();
+                                    if existing_md5 == entry.ckey {
+                                        decoded_opt = Some(existing);
+                                        origin = AcquireOrigin::LocalReuse;
+                                    } else {
+                                        local_extracted = Some((existing_md5, existing));
+                                    }
+                                }
+                            }
+
+                            // 3. Try ZBSDIFF1 differential patch via PA manifest
+                            if decoded_opt.is_none() {
+                                let fallback_ref = local_extracted
+                                    .as_ref()
+                                    .map(|(m, b)| (m, b.as_slice()));
+                                if let Some((patched, patch_dl_size)) =
+                                    try_delta_patch(&client, ctx, &entry.ckey, fallback_ref).await
+                                {
+                                    let saved = (entry.file_size as u64).saturating_sub(patch_dl_size);
+                                    decoded_opt = Some(patched);
+                                    origin = AcquireOrigin::DeltaPatched { saved_bytes: saved };
+                                }
+                            }
+                        }
+
+                        // 4. Fallback to full CDN download
+                        let decoded = match decoded_opt {
+                            Some(d) => d,
+                            None => {
+                                let blte = fetch_ekey_blte(&client, &archives, &index_map, &ekey)
+                                    .await
+                                    .with_context(|| format!("fetch failed for '{}'", entry.path))?;
+                                let d = decode_blte(&blte)
+                                    .with_context(|| format!("BLTE decode failed for '{}'", entry.path))?;
+                                if keep_blte_for_casc {
+                                    blte_opt = Some(blte);
+                                }
+                                d
+                            }
+                        };
 
                         if verify_md5 {
                             let actual: [u8; 16] = Md5::digest(&decoded).into();
@@ -538,21 +929,21 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                             }
                         }
 
-                        // Prevent path traversal outside output_dir
-                        let rel = entry.path.trim_start_matches('/');
-                        let dest = output_dir.join(rel);
-                        if !dest.starts_with(&output_dir) {
-                            bail!("unsafe install path '{}'", entry.path);
+                        if keep_blte_for_casc && blte_opt.is_none() {
+                            blte_opt = Some(encode_blte(&decoded)?);
                         }
+
                         if let Some(parent) = dest.parent() {
                             fs::create_dir_all(parent)?;
                         }
                         fs::write(&dest, &decoded)?;
                         pb.inc(entry.file_size as u64);
 
-                        Ok::<(Key16, Option<Vec<u8>>), anyhow::Error>((
+                        Ok::<(Key16, Option<Vec<u8>>, AcquireOrigin, u64), anyhow::Error>((
                             ekey,
-                            if keep_blte_for_casc { Some(blte) } else { None },
+                            blte_opt,
+                            origin,
+                            entry.file_size as u64,
                         ))
                     }
                 })
@@ -562,8 +953,9 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
             let mut extracted_err = 0usize;
             while let Some(res) = results.next().await {
                 match res {
-                    Ok((ekey, maybe_blte)) => {
+                    Ok((ekey, maybe_blte, origin, logical_size)) => {
                         extracted_ok += 1;
+                        patch_stats.record(origin, logical_size);
                         if let (Some(cw), Some(blte)) = (casc_writer.as_mut(), maybe_blte)
                             && written_casc_ekeys.insert(ekey)
                         {
@@ -617,12 +1009,48 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                         let client = client.clone();
                         let archives = archives.clone();
                         let index_map = index_map.clone();
+                        let patch_ctx = patch_ctx.clone();
                         let pb = pb.clone();
                         async move {
-                            let blte =
-                                fetch_ekey_blte(&client, &archives, &index_map, &entry.ekey).await?;
+                            let mut blte_opt: Option<Vec<u8>> = None;
+                            let mut origin = AcquireOrigin::FullDownload;
+
+                            if let Some(ctx) = &patch_ctx {
+                                // 1. Reuse exact unchanged EKey locally
+                                if let Some(reader) = &ctx.local_casc
+                                    && let Ok(Some(local_blte)) = reader.read_blte_by_ekey(&entry.ekey)
+                                {
+                                    blte_opt = Some(local_blte);
+                                    origin = AcquireOrigin::LocalReuse;
+                                }
+
+                                // 2. Try ZBSDIFF1 delta via target CKey
+                                if blte_opt.is_none()
+                                    && let Some(target_ckey) = ctx.ekey_to_ckey.get(&entry.ekey)
+                                    && let Some((patched, patch_dl_size)) =
+                                        try_delta_patch(&client, ctx, target_ckey, None).await
+                                    && let Ok(reencoded) = encode_blte(&patched)
+                                {
+                                    let saved = entry.file_size.saturating_sub(patch_dl_size);
+                                    blte_opt = Some(reencoded);
+                                    origin = AcquireOrigin::DeltaPatched { saved_bytes: saved };
+                                }
+                            }
+
+                            let blte = match blte_opt {
+                                Some(b) => b,
+                                None => {
+                                    fetch_ekey_blte(&client, &archives, &index_map, &entry.ekey)
+                                        .await?
+                                }
+                            };
                             pb.inc(entry.file_size);
-                            Ok::<(Key16, Vec<u8>), anyhow::Error>((entry.ekey, blte))
+                            Ok::<(Key16, Vec<u8>, AcquireOrigin, u64), anyhow::Error>((
+                                entry.ekey,
+                                blte,
+                                origin,
+                                entry.file_size,
+                            ))
                         }
                     })
                     .buffer_unordered(opts.concurrency);
@@ -631,7 +1059,8 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
                 let mut casc_err = 0usize;
                 while let Some(res) = results.next().await {
                     match res {
-                        Ok((ekey, blte)) => {
+                        Ok((ekey, blte, origin, logical_size)) => {
+                            patch_stats.record(origin, logical_size);
                             if written_casc_ekeys.insert(ekey) {
                                 cw.add_blte_blob(&ekey, &blte)?;
                             }
@@ -678,6 +1107,10 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
             "Wrote CASC storage to {} and .build.info",
             opts.output_dir.join(&data_dir).display()
         );
+    }
+
+    if patch_ctx.is_some() {
+        patch_stats.print_summary();
     }
 
     Ok(())

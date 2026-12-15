@@ -282,9 +282,12 @@ impl NgdpClient {
             for host in &self.hosts {
                 let url = self.build_url(host, kind, hash, suffix);
                 match self.http.get(&url).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        return Ok(resp.bytes().await?.to_vec());
-                    }
+                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                        Ok(bytes) => return Ok(bytes.to_vec()),
+                        Err(e) => {
+                            last_err = Some(anyhow::anyhow!("{url} body read failed: {e}"));
+                        }
+                    },
                     Ok(resp) => {
                         last_err = Some(anyhow::anyhow!("HTTP {} for {url}", resp.status()));
                     }
@@ -299,8 +302,18 @@ impl NgdpClient {
     }
 
     pub async fn fetch_range(&self, hash: &str, offset: u64, size: u32) -> Result<Vec<u8>> {
+        self.fetch_range_kind("data", hash, offset, size).await
+    }
+
+    pub async fn fetch_range_kind(
+        &self,
+        kind: &str,
+        hash: &str,
+        offset: u64,
+        size: u32,
+    ) -> Result<Vec<u8>> {
         if hash.len() < 4 || size == 0 {
-            bail!("invalid range request: hash={hash} offset={offset} size={size}");
+            bail!("invalid range request: kind={kind} hash={hash} offset={offset} size={size}");
         }
         let end = offset + (size as u64) - 1;
         let range_hdr = format!("bytes={offset}-{end}");
@@ -308,7 +321,7 @@ impl NgdpClient {
 
         for attempt in 0..3 {
             for host in &self.hosts {
-                let url = self.build_url(host, "data", hash, "");
+                let url = self.build_url(host, kind, hash, "");
                 match self
                     .http
                     .get(&url)
@@ -317,24 +330,36 @@ impl NgdpClient {
                     .await
                 {
                     Ok(resp) if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
-                        let bytes = resp.bytes().await?;
-                        if bytes.len() == size as usize {
-                            return Ok(bytes.to_vec());
+                        match resp.bytes().await {
+                            Ok(bytes) if bytes.len() == size as usize => {
+                                return Ok(bytes.to_vec());
+                            }
+                            Ok(bytes) => {
+                                last_err = Some(anyhow::anyhow!(
+                                    "short range response from {url}: expected {size}, got {}",
+                                    bytes.len()
+                                ));
+                            }
+                            Err(e) => {
+                                last_err = Some(anyhow::anyhow!("{url} range body read failed: {e}"));
+                            }
                         }
-                        last_err = Some(anyhow::anyhow!(
-                            "short range response from {url}: expected {size}, got {}",
-                            bytes.len()
-                        ));
                     }
-                    Ok(resp) if resp.status().is_success() => {
-                        let bytes = resp.bytes().await?;
-                        let start = offset as usize;
-                        let finish = start + size as usize;
-                        if finish <= bytes.len() {
-                            return Ok(bytes[start..finish].to_vec());
+                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                        Ok(bytes) => {
+                            let start = offset as usize;
+                            let finish = start + size as usize;
+                            if finish <= bytes.len() {
+                                return Ok(bytes[start..finish].to_vec());
+                            }
+                            last_err = Some(anyhow::anyhow!(
+                                "200 OK body shorter than requested range from {url}"
+                            ));
                         }
-                        last_err = Some(anyhow::anyhow!("200 OK body shorter than requested range from {url}"));
-                    }
+                        Err(e) => {
+                            last_err = Some(anyhow::anyhow!("{url} body read failed: {e}"));
+                        }
+                    },
                     Ok(resp) => {
                         last_err = Some(anyhow::anyhow!("HTTP {} for {url} ({range_hdr})", resp.status()));
                     }
@@ -346,7 +371,7 @@ impl NgdpClient {
             tokio::time::sleep(Duration::from_millis(250 * (attempt + 1))).await;
         }
 
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed range fetch {hash} {range_hdr}")))
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed range fetch {kind}/{hash} {range_hdr}")))
     }
 
     pub async fn fetch_config(&self, hash: &str) -> Result<(Vec<u8>, KvConfig)> {

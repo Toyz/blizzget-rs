@@ -5,6 +5,7 @@ mod encoding;
 mod index;
 mod manifest;
 mod ngdp;
+mod patch;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -99,6 +100,10 @@ enum Commands {
         /// Skip MD5 verification of extracted files against CKey
         #[arg(long)]
         no_verify: bool,
+
+        /// Existing local install directory to reuse unchanged files and apply ZBSDIFF1 delta patches from
+        #[arg(long)]
+        from: Option<PathBuf>,
     },
 }
 
@@ -137,6 +142,7 @@ async fn main() -> Result<()> {
             cdn_config,
             data_dir,
             no_verify,
+            from,
         } => {
             let resolve_opts = ResolveOptions {
                 product,
@@ -155,6 +161,7 @@ async fn main() -> Result<()> {
                 concurrency: concurrency.max(1),
                 verify_md5: !no_verify,
                 data_dir_override: data_dir,
+                patch_from: from,
             };
             download_build(&resolved, &dl_opts).await?;
         }

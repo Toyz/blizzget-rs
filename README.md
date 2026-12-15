@@ -8,6 +8,7 @@ A modern Rust CLI rework of [d07RiV/blizzget](https://github.com/d07RiV/blizzget
 - Supports pinning historical builds via `--build-config` and `--cdn-config`
 - Decodes modern BLTE (`N`/`Z`/`F` chunks, 24-bit multi-chunk headers, chunk MD5 verification), Encoding v1 (40-bit sizes), footer-driven CDN `.index` / `archive-group` / `file-index`, and Download (`DL` v1–v3) + Install (`IN` v1) manifests
 - Concurrent async downloads with HTTP `Range` requests, host failover, retries, and progress bars
+- Differential patching via `--from <existing-dir>`: reuses unchanged local CASC/extracted files (0 network traffic) and applies Blizzard `PA` manifest + `patch-archives` `ZBSDIFF1` binary deltas before falling back to full CDN fetches
 - Outputs extracted install files (with CKey MD5 verification), a local 16-bucket CASC archive (`data.NNN`, `.idx`, `config/`, `indices/`, `.build.info`), or both
 
 ## Build
@@ -47,12 +48,14 @@ blizzget download -c ./566e30f4021fdc3a375afc908d1f56cb -o ./out --mode extract
 
 # Pin a specific historical build
 blizzget download -p pro --build-config <hash> --cdn-config <hash> -o ./old-ow
+
+# Differentially update from an existing install (reuses unchanged blobs + applies ZBSDIFF1 deltas)
+blizzget download -p pro --from ./old-ow -o ./new-ow --tags Windows,x86_64,enUS
 ```
 
 ## Caveats
 
 - **Encrypted (`E`) BLTE chunks:** Not decrypted yet (no TACT keyfile / Salsa20 support yet). In `--mode casc` the raw BLTE blobs are still stored; in `--mode extract` encrypted files are skipped with the missing key name logged.
-- **No differential patching:** Downloads fresh builds rather than applying `patch-archives` deltas over an existing install.
 - **Not a replacement for Battle.net for playing:** Mainly meant for datamining, archiving, and build inspection.
 
 ## License
