@@ -1,0 +1,195 @@
+use anyhow::{Context, Result, bail};
+use flate2::read::ZlibDecoder;
+use md5::{Digest, Md5};
+use std::io::Read;
+
+#[derive(Debug, Clone)]
+pub struct ChunkInfo {
+    pub comp_size: usize,
+    pub decomp_size: usize,
+    pub checksum: [u8; 16],
+}
+
+/// Decode a BLTE-encoded buffer into raw bytes.
+pub fn decode_blte(data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() < 8 || &data[0..4] != b"BLTE" {
+        bail!("invalid BLTE magic");
+    }
+
+    let header_size = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+
+    if header_size == 0 {
+        let mut out = Vec::new();
+        decode_chunk(&data[8..], None, &mut out)?;
+        return Ok(out);
+    }
+
+    if data.len() < header_size || header_size < 12 {
+        bail!("truncated BLTE header (header_size={header_size}, len={})", data.len());
+    }
+
+    let flags = data[8];
+    if flags != 0x0F {
+        bail!("unsupported BLTE header flags: 0x{flags:02x}");
+    }
+
+    let chunk_count = ((data[9] as usize) << 16) | ((data[10] as usize) << 8) | (data[11] as usize);
+    let expected_header_len = 12 + chunk_count * 24;
+    if header_size < expected_header_len {
+        bail!(
+            "BLTE header too small for {chunk_count} chunks (header_size={header_size}, need={expected_header_len})"
+        );
+    }
+
+    let mut chunks = Vec::with_capacity(chunk_count);
+    let mut total_decomp = 0usize;
+    let mut off = 12;
+    for _ in 0..chunk_count {
+        let comp_size = u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+        let decomp_size = u32::from_be_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]) as usize;
+        let mut checksum = [0u8; 16];
+        checksum.copy_from_slice(&data[off + 8..off + 24]);
+        total_decomp = total_decomp.saturating_add(decomp_size);
+        chunks.push(ChunkInfo {
+            comp_size,
+            decomp_size,
+            checksum,
+        });
+        off += 24;
+    }
+
+    let mut out = Vec::with_capacity(total_decomp);
+    let mut pos = header_size;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let end = pos
+            .checked_add(chunk.comp_size)
+            .context("BLTE chunk offset overflow")?;
+        if end > data.len() {
+            bail!(
+                "truncated BLTE chunk {idx}: need bytes {pos}..{end}, total len {}",
+                data.len()
+            );
+        }
+        let slice = &data[pos..end];
+        pos = end;
+
+        if chunk.checksum != [0u8; 16] {
+            let actual: [u8; 16] = Md5::digest(slice).into();
+            if actual != chunk.checksum {
+                bail!(
+                    "BLTE chunk {idx} MD5 mismatch (expected {}, got {})",
+                    hex::encode(chunk.checksum),
+                    hex::encode(actual)
+                );
+            }
+        }
+
+        decode_chunk(slice, Some(chunk.decomp_size), &mut out)
+            .with_context(|| format!("failed to decode BLTE chunk {idx}"))?;
+    }
+
+    Ok(out)
+}
+
+fn decode_chunk(chunk: &[u8], expected_len: Option<usize>, out: &mut Vec<u8>) -> Result<()> {
+    if chunk.is_empty() {
+        bail!("empty BLTE chunk");
+    }
+
+    match chunk[0] {
+        b'N' => {
+            let payload = &chunk[1..];
+            if let Some(exp) = expected_len
+                && payload.len() != exp
+            {
+                bail!("raw BLTE chunk size mismatch (expected {exp}, got {})", payload.len());
+            }
+            out.extend_from_slice(payload);
+            Ok(())
+        }
+        b'Z' => {
+            let start_len = out.len();
+            let mut decoder = ZlibDecoder::new(&chunk[1..]);
+            decoder.read_to_end(out).context("zlib decompression failed")?;
+            if let Some(exp) = expected_len
+                && out.len() - start_len != exp
+            {
+                bail!(
+                    "zlib BLTE chunk size mismatch (expected {exp}, got {})",
+                    out.len() - start_len
+                );
+            }
+            Ok(())
+        }
+        b'F' => {
+            let nested = decode_blte(&chunk[1..])?;
+            out.extend_from_slice(&nested);
+            Ok(())
+        }
+        b'E' => {
+            let key_info = if chunk.len() >= 2 {
+                let key_name_len = chunk[1] as usize;
+                if chunk.len() >= 2 + key_name_len {
+                    hex::encode(&chunk[2..2 + key_name_len])
+                } else {
+                    "unknown".to_string()
+                }
+            } else {
+                "unknown".to_string()
+            };
+            bail!("encrypted BLTE chunk (key name: {key_info})");
+        }
+        mode => bail!("unsupported BLTE compression mode: 0x{mode:02x} ({})", mode as char),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    #[test]
+    fn decodes_single_chunk_raw_and_zlib() {
+        let mut raw = b"BLTE\0\0\0\0Nhello world".to_vec();
+        assert_eq!(decode_blte(&raw).unwrap(), b"hello world");
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"compressed payload").unwrap();
+        let z = enc.finish().unwrap();
+
+        raw.clear();
+        raw.extend_from_slice(b"BLTE\0\0\0\0Z");
+        raw.extend_from_slice(&z);
+        assert_eq!(decode_blte(&raw).unwrap(), b"compressed payload");
+    }
+
+    #[test]
+    fn decodes_multi_chunk_with_md5() {
+        let mut c1 = vec![b'N'];
+        c1.extend_from_slice(b"part1-");
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"part2").unwrap();
+        let mut c2 = vec![b'Z'];
+        c2.extend_from_slice(&enc.finish().unwrap());
+
+        let header_size: u32 = 12 + 2 * 24;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"BLTE");
+        buf.extend_from_slice(&header_size.to_be_bytes());
+        buf.push(0x0F);
+        buf.extend_from_slice(&[0, 0, 2]); // 2 chunks
+
+        for (c, ulen) in [(&c1, 6u32), (&c2, 5u32)] {
+            buf.extend_from_slice(&(c.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&ulen.to_be_bytes());
+            let hash: [u8; 16] = Md5::digest(c).into();
+            buf.extend_from_slice(&hash);
+        }
+        buf.extend_from_slice(&c1);
+        buf.extend_from_slice(&c2);
+
+        assert_eq!(decode_blte(&buf).unwrap(), b"part1-part2");
+    }
+}
