@@ -6,7 +6,8 @@ A modern Rust CLI rework of [d07RiV/blizzget](https://github.com/d07RiV/blizzget
 
 - Resolves live builds from Blizzard's patch servers (`versions` / `cdns`) by TACT product code (`-p`) or directly from a `ProductConfig` JSON file (`-c`)
 - Supports pinning historical builds via `--build-config` and `--cdn-config`
-- Decodes modern BLTE (`N`/`Z`/`F` chunks, Salsa20 `E` chunk decryption via `--keyring`, 24-bit multi-chunk headers, chunk MD5 verification), Encoding v1 (40-bit sizes), footer-driven CDN `.index` / `archive-group` / `file-index`, and Download (`DL` v1–v3) + Install (`IN` v1) manifests
+- Decodes modern BLTE (`N`/`Z`/`F` chunks, Salsa20 `'S'` & ARC4 `'A'` `E`-chunk decryption, 24-bit multi-chunk headers, chunk MD5 verification), Encoding v1 (40-bit sizes), footer-driven CDN `.index` / `archive-group` / `file-index`, and Download (`DL` v1–v3) + Install (`IN` v1) manifests
+- Automatically fetches Blizzard's CDN `KeyRing` config from `versions` (or `--keyring-hash`), and merges any additional keys from `--keyring <file>`
 - Targeted pulls via `--filter` (glob patterns like `*.exe`, `data/config/**`, or `re:<regex>`) alongside `--tags`
 - Concurrent async downloads with HTTP `Range` requests, host failover, retries, and progress bars
 - Differential patching via `--from <existing-dir>`: reuses unchanged local CASC/extracted files (0 network traffic) and applies Blizzard `PA` manifest + `patch-archives` `ZBSDIFF1` binary deltas before falling back to full CDN fetches
@@ -60,7 +61,7 @@ blizzget download -p pro --from ./old-ow -o ./new-ow --tags Windows,x86_64,enUS
 
 ## Caveats
 
-- **Encrypted (`E`) BLTE chunks:** Supported via `--keyring <file>` (Salsa20; accepts `key_name:hex_key`, space-separated `wow.tools` / `TACTKeys` files, or CSV). Chunks whose keys aren't in the keyring are skipped in `--mode extract` (logging the missing key name) while `--mode casc` still stores the raw BLTE blobs.
+- **Encrypted (`E`) BLTE chunks:** Automatically loads keys from the build's CDN `KeyRing` config (`config/XX/YY/<KeyRing>`), and supports merging extra keys via `--keyring <file>` (accepts `key-<hex> = <hex>`, `key_name:hex_key`, space-separated `wow.tools`/`TACTKeys`, or CSV). Both Salsa20 (`'S'`) and legacy ARC4 (`'A'`) chunks are supported; chunks whose keys aren't available are skipped in `--mode extract` (logging the missing key name) while `--mode casc` still stores the raw BLTE blobs.
 - **Not a replacement for Battle.net for playing:** Mainly meant for datamining, archiving, and build inspection.
 
 ## License

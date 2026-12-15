@@ -5,7 +5,7 @@ use flate2::write::ZlibEncoder;
 use md5::{Digest, Md5};
 use std::io::{Read, Write};
 
-use crate::keyring::{Keyring, salsa20_xor};
+use crate::keyring::{Keyring, arc4_xor, salsa20_xor};
 
 #[derive(Debug, Clone)]
 pub struct ChunkInfo {
@@ -173,7 +173,7 @@ fn decode_chunk(
 
             let decrypted = match enc_type {
                 b'S' => salsa20_xor(key, &iv, ciphertext),
-                b'A' => bail!("unsupported legacy ARC4 BLTE encryption (key {key_name:016X})"),
+                b'A' => arc4_xor(key, ciphertext),
                 other => bail!("unsupported BLTE encryption type 0x{other:02x}"),
             };
 

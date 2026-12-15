@@ -53,9 +53,13 @@ enum Commands {
         #[arg(long)]
         cdn_config: Option<String>,
 
-        /// Optional TACT keyring file (key_name:hex_key or space/CSV separated) for encrypted manifests
+        /// Optional TACT keyring file (key_name:hex_key, CDN KeyRing, whitespace, or CSV) merged with CDN KeyRing
         #[arg(long)]
         keyring: Option<PathBuf>,
+
+        /// Override CDN KeyRing config hash
+        #[arg(long)]
+        keyring_hash: Option<String>,
 
         /// Filter listed Install files by glob (e.g. '*.exe', 'data/config/**') or regex ('re:^data/.*')
         #[arg(short, long, value_delimiter = ',')]
@@ -96,9 +100,13 @@ enum Commands {
         #[arg(short, long, value_delimiter = ',')]
         filter: Vec<String>,
 
-        /// Optional TACT keyring file (key_name:hex_key or space/CSV separated) for decrypting BLTE E-chunks
+        /// Optional TACT keyring file (key_name:hex_key, CDN KeyRing, whitespace, or CSV) merged with CDN KeyRing
         #[arg(long)]
         keyring: Option<PathBuf>,
+
+        /// Override CDN KeyRing config hash
+        #[arg(long)]
+        keyring_hash: Option<String>,
 
         /// Maximum concurrent HTTP requests
         #[arg(short = 'j', long, default_value_t = 16)]
@@ -138,6 +146,7 @@ async fn main() -> Result<()> {
             build_config,
             cdn_config,
             keyring,
+            keyring_hash,
             filter,
             list_files,
         } => {
@@ -149,6 +158,7 @@ async fn main() -> Result<()> {
                 build_config,
                 cdn_config,
                 keyring,
+                keyring_hash,
             };
             let resolved = resolve_build(&opts).await?;
             print_build_info(&resolved, list_files, &path_filter);
@@ -162,6 +172,7 @@ async fn main() -> Result<()> {
             tags,
             filter,
             keyring,
+            keyring_hash,
             concurrency,
             build_config,
             cdn_config,
@@ -177,6 +188,7 @@ async fn main() -> Result<()> {
                 build_config,
                 cdn_config,
                 keyring,
+                keyring_hash,
             };
             let resolved = resolve_build(&resolve_opts).await?;
             print_build_info(&resolved, false, &path_filter);

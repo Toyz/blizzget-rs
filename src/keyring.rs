@@ -47,7 +47,9 @@ impl Keyring {
             }
 
             let name_str = parts[0]
-                .strip_prefix("0x")
+                .strip_prefix("key-")
+                .or_else(|| parts[0].strip_prefix("KEY-"))
+                .or_else(|| parts[0].strip_prefix("0x"))
                 .or_else(|| parts[0].strip_prefix("0X"))
                 .unwrap_or(parts[0]);
             let key_str = parts[1]
@@ -85,8 +87,26 @@ impl Keyring {
         self.keys.insert(key_name, key);
     }
 
+    pub fn merge_from_str(&mut self, text: &str) -> Result<usize> {
+        let parsed = Self::from_str(text)?;
+        let count = parsed.keys.len();
+        self.keys.extend(parsed.keys);
+        Ok(count)
+    }
+
+    pub fn merge_from_file(&mut self, path: &Path) -> Result<usize> {
+        let parsed = Self::from_file(path)?;
+        let count = parsed.keys.len();
+        self.keys.extend(parsed.keys);
+        Ok(count)
+    }
+
     pub fn len(&self) -> usize {
         self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 
     /// Look up a 16-byte key by canonical `u64` key name, falling back to byte-swapped order
@@ -186,6 +206,31 @@ pub fn salsa20_xor(key: &[u8; 16], iv: &[u8; 8], input: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Legacy ARC4 (RC4) stream cipher for BLTE `'A'` encrypted chunks.
+pub fn arc4_xor(key: &[u8], input: &[u8]) -> Vec<u8> {
+    let mut s = [0u8; 256];
+    for (i, slot) in s.iter_mut().enumerate() {
+        *slot = i as u8;
+    }
+    let mut j: u8 = 0;
+    for i in 0..256 {
+        j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+        s.swap(i, j as usize);
+    }
+
+    let mut out = Vec::with_capacity(input.len());
+    let mut i: u8 = 0;
+    let mut j: u8 = 0;
+    for &b in input {
+        i = i.wrapping_add(1);
+        j = j.wrapping_add(s[i as usize]);
+        s.swap(i as usize, j as usize);
+        let k = s[s[i as usize].wrapping_add(s[j as usize]) as usize];
+        out.push(b ^ k);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,13 +239,18 @@ mod tests {
     fn parses_multiple_keyfile_formats() {
         let sample = "\
 # comment
+key-1b3e4e1ecfb25877 = 3de60d37c664723595f27c5cdbf08bfa
 E6DE529515D5322E:1D58846A1C871BA08C2ECD7B32FACA41
 0xE6F58B08B45D7A12 18F34DA5A691F6AAF1F9A705B656E01F // trailing comment
 E7357F7B88B8338D,9BAC5D219CE71984CBD6BE98E72AB83C
 0
 ";
         let kr = Keyring::from_str(sample).unwrap();
-        assert_eq!(kr.len(), 3);
+        assert_eq!(kr.len(), 4);
+        assert_eq!(
+            kr.get(0x1b3e4e1ecfb25877).unwrap()[0..4],
+            [0x3d, 0xe6, 0x0d, 0x37]
+        );
         assert_eq!(
             kr.get(0xE6DE529515D5322E).unwrap()[0..4],
             [0x1D, 0x58, 0x84, 0x6A]

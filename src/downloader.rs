@@ -37,6 +37,7 @@ pub struct ResolveOptions {
     pub build_config: Option<String>,
     pub cdn_config: Option<String>,
     pub keyring: Option<PathBuf>,
+    pub keyring_hash: Option<String>,
 }
 
 pub struct ResolvedBuild {
@@ -46,6 +47,8 @@ pub struct ResolvedBuild {
     pub version_row: VersionRow,
     pub client: NgdpClient,
     pub keyring: Option<Arc<Keyring>>,
+    pub keyring_hash: String,
+    pub keyring_raw: Option<Vec<u8>>,
     pub build_config_hash: String,
     pub build_config_raw: Vec<u8>,
     pub build_config: KvConfig,
@@ -83,15 +86,6 @@ fn second_token(val: &str) -> Option<&str> {
 }
 
 pub async fn resolve_build(opts: &ResolveOptions) -> Result<ResolvedBuild> {
-    let keyring = match &opts.keyring {
-        Some(path) => {
-            let kr = Keyring::from_file(path)?;
-            eprintln!("Loaded {} TACT keys from {}", kr.len(), path.display());
-            Some(Arc::new(kr))
-        }
-        None => None,
-    };
-
     let product_info = match &opts.product_config {
         Some(path) => Some(ProductConfigInfo::from_file(path)?),
         None => None,
@@ -122,6 +116,38 @@ pub async fn resolve_build(opts: &ResolveOptions) -> Result<ResolvedBuild> {
         .context("no matching region in cdns table")?;
 
     let client = NgdpClient::new(http, product.clone(), version_row.region.clone(), &cdn_row);
+
+    // Build combined Keyring from CDN KeyRing config (if present) + optional user `--keyring` file.
+    let keyring_hash = opts
+        .keyring_hash
+        .clone()
+        .unwrap_or_else(|| version_row.keyring.clone());
+    let mut combined_keyring = Keyring::default();
+    let mut keyring_raw: Option<Vec<u8>> = None;
+    if !keyring_hash.is_empty() {
+        match client.fetch_bytes("config", &keyring_hash, "").await {
+            Ok(raw) => {
+                let text = String::from_utf8_lossy(&raw);
+                match combined_keyring.merge_from_str(&text) {
+                    Ok(n) => {
+                        eprintln!("Loaded {n} keys from CDN KeyRing ({keyring_hash})");
+                        keyring_raw = Some(raw);
+                    }
+                    Err(e) => eprintln!("Warning: failed to parse CDN KeyRing {keyring_hash}: {e}"),
+                }
+            }
+            Err(e) => eprintln!("Warning: failed to fetch CDN KeyRing {keyring_hash}: {e}"),
+        }
+    }
+    if let Some(path) = &opts.keyring {
+        let n = combined_keyring.merge_from_file(path)?;
+        eprintln!("Loaded {n} TACT keys from {}", path.display());
+    }
+    let keyring = if combined_keyring.is_empty() {
+        None
+    } else {
+        Some(Arc::new(combined_keyring))
+    };
 
     let build_config_hash = opts
         .build_config
@@ -219,6 +245,8 @@ pub async fn resolve_build(opts: &ResolveOptions) -> Result<ResolvedBuild> {
         version_row,
         client,
         keyring,
+        keyring_hash,
+        keyring_raw,
         build_config_hash,
         build_config_raw,
         build_config,
@@ -266,12 +294,16 @@ pub fn print_build_info(b: &ResolvedBuild, list_files: bool, filter: &PathFilter
     }
     println!("ProductConfig:    {}", b.version_row.product_config);
     println!(
-        "KeyRing:          {}",
-        if b.version_row.keyring.is_empty() {
+        "KeyRing:          {}{}",
+        if b.keyring_hash.is_empty() {
             "(none)"
         } else {
-            &b.version_row.keyring
-        }
+            &b.keyring_hash
+        },
+        b.keyring
+            .as_ref()
+            .map(|kr| format!(" ({} keys loaded)", kr.len()))
+            .unwrap_or_default()
     );
     println!("CDN Path:         {} ({})", b.client.cdn_path, b.client.hosts.join(", "));
     println!(
@@ -795,6 +827,9 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
         let mut cw = CascWriter::new(&opts.output_dir, &data_dir)?;
         cw.write_config(&b.cdn_config_hash, &b.cdn_config_raw)?;
         cw.write_config(&b.build_config_hash, &b.build_config_raw)?;
+        if let Some(raw_kr) = &b.keyring_raw {
+            cw.write_config(&b.keyring_hash, raw_kr)?;
+        }
         cw.add_blte_blob(&b.encoding_ekey, &b.encoding_raw)?;
         if let (Some(ek), Some(raw)) = (&b.download_ekey, &b.download_raw) {
             cw.add_blte_blob(ek, raw)?;
@@ -1146,7 +1181,7 @@ pub async fn download_build(b: &ResolvedBuild, opts: &DownloadOptions) -> Result
             &b.client.hosts,
             &opts.tags.join(":"),
             &b.version_row.versions_name,
-            &b.version_row.keyring,
+            &b.keyring_hash,
             &b.product,
         )?;
         eprintln!(
